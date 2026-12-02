@@ -1,0 +1,60 @@
+{
+  "name": "pi-mistral-pool",
+  "description": "Mistral Vibe provider and multi-key pool for Pi Coding Agent: editable 9-model catalog, ACP (vibe-acp) + Direct HTTP proxy toggle, priority/weight routing, 20-image budget offload, and /mistral TUI manager.",
+  "version": "0.6.0",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "mistral",
+    "vibe",
+    "acp",
+    "llm-provider"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/lili-luo/pi-extension-bundle.git",
+    "directory": "pi-mistral-pool"
+  },
+  "homepage": "https://github.com/lili-luo/pi-extension-bundle/tree/main/pi-mistral-pool#readme",
+  "license": "MIT",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./store": "./lib/pool-store.js",
+    "./proxy": "./lib/proxy.js",
+    "./adapter": "./lib/adapter.js",
+    "./acp": "./lib/acp-runtime.js",
+    "./direct": "./lib/direct-stream.js",
+    "./bridge": "./lib/pi-bridge.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "README.md",
+    "LICENSE"
+  ],
+  "pi": {
+    "extensions": [
+      "./lib/index.js"
+    ]
+  },
+  "engines": {
+    "node": ">=22.19"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-ai": {
+      "optional": true
+    },
+    "@earendil-works/pi-coding-agent": {
+      "optional": true
+    }
+  },
+  "scripts": {
+    "test": "node --import ./tests/esm-node-path.mjs --test tests/*.test.mjs"
+  }
+}

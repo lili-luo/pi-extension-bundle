@@ -1,0 +1,95 @@
+# pi-extension-bundle
+
+面向 [Pi Coding Agent](https://pi.dev)（`@earendil-works/pi-coding-agent >= 1.7.0`）的扩展组合包，各扩展位于独立子目录，支持一键整包安装、按扩展启用或本地子目录独立安装。
+
+> **English Overview:** Extension and provider bundle for [Pi Coding Agent](https://pi.dev) (`pi-coding-agent >= 1.7.0`), with each extension organized in its own standalone package directory. Includes [`pi-antigravity-acp`](./pi-antigravity-acp) (8 models over local `agy acp`, `bridge`/`native` modes, multi-account isolation, Cloud Code quota, and in-stream anti-degrade retry), [`pi-mistral-pool`](./pi-mistral-pool) (9 default models with `vibe-acp` `$300` / Direct HTTP `$30` dual-route switching, priority/weight key pool, and 20-image offload), and [`agy-context-unlock`](./agy-context-unlock) (optional ~1M context unlock scripts for local `agy`).
+
+## 使用前风险提示（Antigravity）
+
+Google 会使用提示词特征进行检测，[`pi-antigravity-acp`](./pi-antigravity-acp) 已在系统提示与工具描述处理上做了针对性缓解，但**上游封号与账号验证（`VALIDATION_REQUIRED`）已经出现**。
+
+请谨慎使用：目前付费套餐封号情况相对较少，活动、赠送类账号封号较为集中。接入账号前请确认该账号可以承受封禁风险；更多细节见 [`pi-antigravity-acp`](./pi-antigravity-acp)。
+
+## 包含目录
+
+| 目录 | 版本 | 核心能力 |
+|---|---|---|
+| [`pi-antigravity-acp`](./pi-antigravity-acp) | `0.5.0` | 通过本机官方 `agy acp` 接入 Antigravity（内置 8 款模型：`gemini-4-carbon`、`gemini-4-argon`、`gemini-4-hydrogen`、`gemini-4-hydrogen-xhigh`、`gemini-3.8-flash`、`claude-opus-5-5`、`claude-sonnet-5-5`、`gpt-oss-120b-medium`）。凭据保留在官方进程与系统钥匙串中；支持 `bridge`（回环 MCP 工具桥 + 85s 长工具中继）与 `native`（原生工作区内置工具）双引擎、多账号 `$HOME`/钥匙串隔离、逐步精确用量、额度诊断、128K 截断自动重答保护及 `/agy` 交互面板。 |
+| [`pi-mistral-pool`](./pi-mistral-pool) | `0.6.0` | Mistral Vibe 一级供应商与多 Key 池扩展（内置 9 款主流模型及前缀自动补全与 `/v1/models` 发现）。支持官方 `vibe-acp`（`$300` Vibe 池）与直连 OpenAI Responses HTTP 代理（`127.0.0.1:28402/v1`，`$30` Studio 池）一键切换、Priority/Weight 优先级与权重调度、会话粘滞、20 图请求预算与 `400 / 3051` 自动卸载，以及 `/mistral` 交互面板。 |
+| [`agy-context-unlock`](./agy-context-unlock) | — | 可选的本机上下文解锁脚本，将官方 `agy` / 桌面端默认 256K 上下文解锁至约 1M（983,040）并解除单步 64K（192KB）截断上限。需手动运行或配合 `autoPatch`（`~/.pi/agent/antigravity-acp/tools/agy-patch.py` 或 `~/.gemini/antigravity/tools/agy-patch.py`）使用，不随 Pi 自动执行。 |
+
+## 安装
+
+前置要求：Node.js `>= 22.19` 与 Pi CLI（`@earendil-works/pi-coding-agent >= 1.7.0`）。两个扩展的构建产物 `lib/` 均已提交，安装后开箱即用，无需本地编译。
+
+### 方式一：一键安装整个扩展包（推荐）
+
+```sh
+pi install git:github.com/lili-luo/pi-extension-bundle
+```
+
+安装完成后可通过 `pi --list-models` 验证 `antigravity/*`（8 款）与 `mistral-vibe/*`（9 款）共 17 款模型已就绪。
+
+### 方式二：从组合包中仅启用单个扩展
+
+安装整个组合包后，可运行 `pi config` 在交互界面中单独开关扩展，或在 `~/.pi/agent/settings.json`（项目级为 `.pi/settings.json`）的 `packages` 中通过 `extensions` 过滤（路径相对仓库根目录，**不带**前导 `./`）：
+
+**仅启用 `pi-antigravity-acp`：**
+
+```json
+{
+  "packages": [
+    {
+      "source": "git:github.com/lili-luo/pi-extension-bundle",
+      "extensions": ["pi-antigravity-acp/lib/index.js"]
+    }
+  ]
+}
+```
+
+**仅启用 `pi-mistral-pool`：**
+
+```json
+{
+  "packages": [
+    {
+      "source": "git:github.com/lili-luo/pi-extension-bundle",
+      "extensions": ["pi-mistral-pool/lib/index.js"]
+    }
+  ]
+}
+```
+
+### 方式三：克隆后按子目录安装或单次试用
+
+```sh
+git clone https://github.com/lili-luo/pi-extension-bundle.git
+cd pi-extension-bundle
+
+# 仅安装单个子目录
+pi install ./pi-antigravity-acp
+# 或
+pi install ./pi-mistral-pool
+
+# 不写入配置文件，单次试用整包或单个子目录
+pi -e ./pi-extension-bundle --list-models
+pi -e ./pi-antigravity-acp
+pi -e ./pi-mistral-pool
+```
+
+## 常用交互命令
+
+- **Antigravity（`/agy`）**：运行 `/agy` 打开交互菜单，或直接使用子命令：`/agy status`、`/agy quota`、`/agy mode [bridge|native]`、`/agy effort [low|medium|high]`、`/agy context [0|256k|512k|1m]`、`/agy degrade [off|truncation|strict]`、`/agy accounts [list|add|login|enable|disable|remove|priority|proxy|import-dsh]`、`/agy refresh`、`/agy patch`。
+- **Mistral Vibe（`/mistral`）**：运行 `/mistral` 打开交互菜单，或直接使用子命令：`/mistral status`、`/mistral mode [acp|direct]`、`/mistral keys [list|add|enable|disable|remove|schedule|probe]`、`/mistral models [list|add|remove|reset|discover]`、`/mistral import-dsh`。
+
+> 迁移提示：从 DSH 插件迁移的用户可通过 `/agy accounts import-dsh` 或 `/mistral import-dsh` 显式导入原 `~/.dsh` 配置；插件不会自动读取 `~/.dsh` 目录。
+
+## 参考协议
+
+- [Pi Packages 文档](https://github.com/earendil-works/pi/blob/main/docs/packages.md)
+- [Agent Client Protocol (ACP)](https://agentclientprotocol.com/get-started/introduction)
+- [Antigravity CLI ACP](https://antigravity.google/docs/cli/acp/)
+
+## 社区
+
+本项目在 [LINUX DO](https://linux.do) 社区进行开源推广，感谢社区佬友的交流、反馈与建议。

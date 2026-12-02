@@ -1,0 +1,32 @@
+{
+  "name": "pi-extension-bundle",
+  "version": "0.1.0",
+  "description": "Pi coding agent extension bundle: Google Antigravity ACP provider and Mistral Vibe multi-key pool",
+  "private": false,
+  "license": "MIT",
+  "type": "module",
+  "keywords": [
+    "pi-package"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/lili-luo/pi-extension-bundle.git"
+  },
+  "engines": {
+    "node": ">=22.19"
+  },
+  "pi": {
+    "extensions": [
+      "./pi-antigravity-acp/lib/index.js",
+      "./pi-mistral-pool/lib/index.js"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "scripts": {
+    "build": "npm --prefix pi-antigravity-acp run build",
+    "test": "npm --prefix pi-antigravity-acp test && npm --prefix pi-mistral-pool test"
+  }
+}
