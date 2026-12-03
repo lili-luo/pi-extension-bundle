@@ -1,8 +1,8 @@
 # agy-context-unlock
 
-把本机官方 Antigravity 客户端的上下文窗口从默认 256K 放到约 1M（983,040），并同步解除单条用户消息 64K（192KB）截断上限。支持 macOS（arm64 / x86-64）、Linux（x86-64 / arm64）与 Windows（x86-64 / arm64），要求 `agy >= 1.5.0`。
+把本机官方 Antigravity 客户端的上下文窗口从默认 256K 放到约 1M（983,040），并同步解除单条用户消息 64K（192KB）截断上限。支持 macOS（arm64 / x86-64）、Linux（x86-64 / arm64）与 Windows（x86-64 / arm64），要求 `agy >= 1.5.0`（已验证至 `1.5.21`，兼容新版 1-hop `AutoCompactOverride` 原生环境变量读取）。
 
-> **English summary:** Local binary patch scripts for the official Antigravity CLI (`agy`) and desktop `language_server` to unlock ~1M context (983,040 tokens) and lift the 64K/192KB per-step `USER_INPUT` limit. Not installed automatically by Pi; place `agy-patch.py` in `~/.pi/agent/antigravity-acp/tools/agy-patch.py` (or `~/.gemini/antigravity/tools/agy-patch.py`) for `pi-antigravity-acp` `autoPatch`.
+> **English summary:** Local binary patch scripts for the official Antigravity CLI (`agy` 1.5.0–1.5.21) and desktop `language_server` to unlock ~1M context (983,040 tokens) and lift the 64K/192KB per-step `USER_INPUT` limit. Not installed automatically by Pi; place `agy-patch.py` in `~/.pi/agent/antigravity-acp/tools/agy-patch.py` (or `~/.gemini/antigravity/tools/agy-patch.py`) for `pi-antigravity-acp` `autoPatch`.
 
 这个目录不随 Pi 扩展自动执行。只运行这里的脚本才会改写本机官方 `agy` 二进制。`agy` 或 Antigravity 桌面端升级后，新二进制会回到 256K，需要再运行一次。
 
@@ -65,15 +65,13 @@ python agy-patch.py `
 
 macOS 下若同时使用官方终端与桌面客户端，可用 `agy-autopatch.py` 配合 `launchd` 自动重打补丁：它先做 `--dry-run`，仅在二进制回到官方原版时写入，并向当前桌面端 `language_server` 发送一次 `SIGTERM` 触发热重载。
 
-`agy-autopatch.py` 默认寻找这三个路径：
+`agy-autopatch.py` 的路径解析顺序与环境变量覆盖：
 
-```text
-~/.local/bin/agy
-/Applications/Antigravity.app/Contents/Resources/bin/language_server
-~/.gemini/antigravity/tools/agy-patch.py
-```
+- **CLI 二进制**：优先读取环境变量 `AGY_CLI_BIN`，未设置时默认为 `~/.local/bin/agy`
+- **解锁脚本（`agy-patch.py`）**：优先读取环境变量 `AGY_PATCHER`，其次自动使用与 `agy-autopatch.py` 同目录下的 `agy-patch.py`，最后回退至 `~/.gemini/antigravity/tools/agy-patch.py`
+- **桌面端后端**：`/Applications/Antigravity.app/Contents/Resources/bin/language_server`
 
-因此若同时启用 `agy-autopatch.py`，建议将 `agy-patch.py` 放在 `~/.gemini/antigravity/tools/agy-patch.py`（`pi-antigravity-acp` 同样会自动回退发现该路径）。
+直接在本目录运行 `python3 agy-autopatch.py` 时会自动使用同目录下的 `agy-patch.py`；若配合 `launchd` 部署到其他目录，可通过 `AGY_PATCHER` 指向 `~/.pi/agent/antigravity-acp/tools/agy-patch.py`，或将 `agy-patch.py` 放在 `~/.gemini/antigravity/tools/agy-patch.py`（`pi-antigravity-acp` 同样会自动回退发现该路径）。当 CLI 在磁盘完成补丁写入且检测到仍有 `agy` 进程在运行时，日志会提示新补丁将在下次重启 `agy` 时生效。
 
 手动跑一次：
 
