@@ -614,3 +614,30 @@ test('McpBridge answers 400 to malformed request targets without crashing and ke
     await bridge.close()
   }
 })
+
+test('ACP permission gate rejects title spoofs, substring spoofs, session mismatches, and allow_always-only options', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'pool-acp-perm-'))
+  const cacheDir = join(home, 'cache-vibe')
+  const runtime = new VibeAcpRuntime({
+    piHome: home,
+    cacheDir,
+    sourceVibeHome: join(home, 'no-src'),
+    getUpstream: () => 'https://api.mistral.ai',
+    getVibeCommand: () => FAKE_VIBE_ACP,
+    selectVibeKey: () => makeKey('v1', 300),
+    exhaustKey: () => {},
+    recordUsage: () => {},
+  })
+  try {
+    const chunks = await collect(runtime.stream({
+      provider: 'mistral-vibe',
+      model: 'zai-glm-5-3',
+      sessionId: 'perm-hardening',
+      tools: [{ name: 'read', description: 'Read file', parameters: { type: 'object', properties: { path: { type: 'string' } } } }],
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'TRIGGER_PERMISSION_HARDENING' }] }],
+    }))
+    assert.equal(chunks.find((c) => c.type === 'text-delta')?.text, 'hardened:reject_once/reject_once/reject_once/reject_once/allow_once')
+  } finally {
+    await runtime.dispose()
+  }
+})

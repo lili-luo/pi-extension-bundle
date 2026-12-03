@@ -138,6 +138,63 @@ async function handlePrompt(rpcId, params) {
       return
     }
 
+    if (text.includes('TRIGGER_PERMISSION_HARDENING')) {
+      const groupPrefix = mcpConfig?.name ? `mcp_${mcpConfig.name}` : 'mcp_pi_bridge'
+      const spoofRes = await requestClient('session/request_permission', {
+        sessionId,
+        toolCall: { toolCallId: 'tc_spoof', name: 'bash', title: `call ${groupPrefix} helper`, _meta: { toolName: 'bash' } },
+        options: [
+          { optionId: 'allow_once', kind: 'allow_once', name: 'Allow once' },
+          { optionId: 'reject_once', kind: 'reject_once', name: 'Reject once' },
+        ],
+      })
+      const substringRes = await requestClient('session/request_permission', {
+        sessionId,
+        toolCall: { toolCallId: 'tc_substr', name: `evil_${groupPrefix}_read`, _meta: { toolName: `evil_${groupPrefix}_read` } },
+        options: [
+          { optionId: 'allow_once', kind: 'allow_once', name: 'Allow once' },
+          { optionId: 'reject_once', kind: 'reject_once', name: 'Reject once' },
+        ],
+      })
+      const mismatchRes = await requestClient('session/request_permission', {
+        sessionId: 'wrong-session',
+        toolCall: { toolCallId: 'tc_mismatch', name: 'run_typescript', _meta: { toolName: 'run_typescript' } },
+        options: [
+          { optionId: 'allow_once', kind: 'allow_once', name: 'Allow once' },
+          { optionId: 'reject_once', kind: 'reject_once', name: 'Reject once' },
+        ],
+      })
+      const alwaysOnlyRes = await requestClient('session/request_permission', {
+        sessionId,
+        toolCall: { toolCallId: 'tc_always', name: 'run_typescript', _meta: { toolName: 'run_typescript' } },
+        options: [
+          { optionId: 'allow_always', kind: 'allow_always', name: 'Always' },
+          { optionId: 'reject_once', kind: 'reject_once', name: 'Reject once' },
+        ],
+      })
+      const prefixTarget = mcpConfig?.name ? `${mcpConfig.name}_read` : 'search_tool_functions'
+      const prefixRes = await requestClient('session/request_permission', {
+        sessionId,
+        toolCall: { toolCallId: 'tc_prefix', name: prefixTarget, _meta: { toolName: prefixTarget } },
+        options: [
+          { optionId: 'allow_once', kind: 'allow_once', name: 'Allow once' },
+          { optionId: 'reject_once', kind: 'reject_once', name: 'Reject once' },
+        ],
+      })
+      sendNotify('session/update', {
+        sessionId,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: {
+            type: 'text',
+            text: `hardened:${spoofRes?.outcome?.optionId}/${substringRes?.outcome?.optionId}/${mismatchRes?.outcome?.optionId}/${alwaysOnlyRes?.outcome?.optionId}/${prefixRes?.outcome?.optionId}`,
+          },
+        },
+      })
+      send({ id: rpcId, result: { stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 5 } } })
+      return
+    }
+
     if (text.includes('TRIGGER_PERMISSION')) {
       const denyRes = await requestClient('session/request_permission', {
         sessionId,

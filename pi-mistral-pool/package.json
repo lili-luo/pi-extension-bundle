@@ -1,7 +1,7 @@
 {
   "name": "pi-mistral-pool",
   "description": "Mistral Vibe provider and multi-key pool for Pi Coding Agent: editable 9-model catalog, ACP (vibe-acp) + Direct HTTP proxy toggle, priority/weight routing, 20-image budget offload, and /mistral TUI manager.",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "keywords": [
     "pi-package",
     "pi-extension",

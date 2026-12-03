@@ -1782,7 +1782,7 @@ export class VibeAcpRuntime {
             fs: { readTextFile: false, writeTextFile: false },
             terminal: false,
           },
-          clientInfo: { name: 'pi-mistral-pool', version: '0.6.0' },
+          clientInfo: { name: 'pi-mistral-pool', version: '0.6.1' },
         },
         { signal, timeoutMs: 20_000 },
       )
@@ -1941,21 +1941,22 @@ export class VibeAcpRuntime {
   #handlePermission(conv, params) {
     const options = Array.isArray(params?.options) ? params.options : []
     const allowOption = options.find((o) => o?.kind === 'allow_once' || o?.optionId === 'allow_once')
-      ?? options.find((o) => o?.kind === 'allow_always')
     const rejectOption = options.find((o) => o?.kind === 'reject_once' || o?.optionId === 'reject_once')
       ?? options.find((o) => String(o?.kind ?? '').startsWith('reject'))
 
+    if (params?.sessionId !== undefined && conv.sessionId !== undefined && params.sessionId !== conv.sessionId) {
+      return rejectOption
+        ? { outcome: { outcome: 'selected', optionId: rejectOption.optionId } }
+        : { outcome: { outcome: 'cancelled' } }
+    }
+
     const toolCall = params?.toolCall ?? {}
-    const title = String(toolCall.title ?? '')
-    const rawName = String(toolCall._meta?.toolName ?? toolCall.name ?? '')
+    const rawName = String(toolCall._meta?.toolName ?? toolCall.name ?? '').trim()
     const prefix = conv.serverName ? `${conv.serverName}_` : ''
-    const groupPrefix = conv.serverName ? `${vibeGroupName(conv.serverName)}` : ''
     const allowed = Boolean(
       rawName === 'run_typescript'
       || rawName === 'search_tool_functions'
-      || (prefix && rawName.startsWith(prefix))
-      || (groupPrefix && (rawName.includes(groupPrefix) || title.includes(groupPrefix)))
-      || (conv.turn && conv.turn.pendingCalls.size > 0),
+      || (prefix && rawName.startsWith(prefix)),
     )
 
     if (allowed && allowOption) {

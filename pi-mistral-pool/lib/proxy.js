@@ -82,12 +82,12 @@ export function forwardableHeaders(headers, apiKey) {
   return out
 }
 
-/** Whether an origin may talk to the loopback admin surface. */
+/** Whether an origin may talk to the loopback admin surface or `/v1` proxy. */
 export function isAllowedOrigin(origin) {
   if (!origin) return true
   try {
     const url = new URL(origin)
-    return url.hostname === '127.0.0.1' || url.hostname === 'localhost' || url.hostname === '::1'
+    return url.hostname === '127.0.0.1' || url.hostname === 'localhost' || url.hostname === '[::1]' || url.hostname === '::1'
   } catch {
     return false
   }
@@ -494,20 +494,38 @@ export function createPoolRuntime(config = {}) {
     globalSoftLimit: config.globalSoftLimit,
   })
 
-  const serve = async (req, res, body) => {
+  const serve = async (req, res, body, parsedUrl) => {
     await ensure()
+    const clientAbort = new AbortController()
+    let activeNode = null
+    const onClientClose = () => {
+      if (!res.writableEnded) {
+        clientAbort.abort()
+        activeNode?.destroy()
+      }
+    }
+    const cleanupClose = () => {
+      res.off('close', onClientClose)
+    }
+    res.on('close', onClientClose)
+    if (res.destroyed && !res.writableEnded) {
+      clientAbort.abort()
+    }
     const affinity = affinityOf(req.headers, body)
     const maxAttempts = Math.max(1, Math.min(store.keys.length || 1, 8))
+    const upstreamBase = (store.upstream ?? DEFAULT_UPSTREAM).replace(/\/+$/, '')
+    const pathAndQuery = parsedUrl ? `${parsedUrl.pathname}${parsedUrl.search}` : (req.url ?? '/')
     let attempts = 0
     let lastStatus = 502
     let lastBody = ''
-    while (attempts < maxAttempts) {
+    while (attempts < maxAttempts && !clientAbort.signal.aborted) {
       attempts += 1
       const key = selectKey(store, affinity, {
         mode: 'direct',
         directKeyScope: store.directKeyScope ?? 'auto',
       })
       if (!key) {
+        cleanupClose()
         sendJson(res, 402, {
           error: {
             message: 'pi-mistral-pool: no usable key left in the pool',
@@ -517,7 +535,7 @@ export function createPoolRuntime(config = {}) {
         })
         return
       }
-      const url = `${store.upstream ?? DEFAULT_UPSTREAM}${req.url}`
+      const url = `${upstreamBase}${pathAndQuery}`
       const headers = forwardableHeaders(req.headers, key.key)
       let upstream
       try {
@@ -525,14 +543,24 @@ export function createPoolRuntime(config = {}) {
           method: req.method,
           headers,
           body: req.method === 'GET' || req.method === 'HEAD' ? undefined : body,
-          signal: AbortSignal.timeout(600_000),
+          signal: AbortSignal.any([AbortSignal.timeout(600_000), clientAbort.signal]),
         })
       } catch (error) {
+        if (clientAbort.signal.aborted) {
+          cleanupClose()
+          return
+        }
         key.lastError = `network: ${error?.message ?? error}`.slice(0, 400)
         dirty()
         lastStatus = 502
         lastBody = key.lastError
         continue
+      }
+
+      if (clientAbort.signal.aborted) {
+        cleanupClose()
+        await upstream.body?.cancel().catch(() => {})
+        return
       }
 
       if (upstream.status >= 200 && upstream.status < 300) {
@@ -549,20 +577,24 @@ export function createPoolRuntime(config = {}) {
         })
         res.writeHead(upstream.status, outHeaders)
         if (!upstream.body) {
+          cleanupClose()
           res.end()
           return
         }
         const node = Readable.fromWeb(upstream.body)
+        activeNode = node
         node.on('data', (chunk) => {
           tap.push(chunk)
           res.write(chunk)
         })
         node.on('end', () => {
+          cleanupClose()
           tap.end()
           res.end()
           dirty()
         })
         node.on('error', (error) => {
+          cleanupClose()
           tap.end()
           dirty()
           logger?.warn?.(`mistral-pool: stream error: ${error?.message ?? error}`)
@@ -572,6 +604,10 @@ export function createPoolRuntime(config = {}) {
       }
 
       const text = await upstream.text().catch(() => '')
+      if (clientAbort.signal.aborted) {
+        cleanupClose()
+        return
+      }
       lastStatus = upstream.status
       lastBody = text
       if (isKeyExhausted(upstream.status, text)) {
@@ -581,13 +617,18 @@ export function createPoolRuntime(config = {}) {
         await saveStore(paths, store).catch(() => {})
         continue
       }
-      res.writeHead(upstream.status, {
-        'content-type': upstream.headers.get('content-type') ?? 'application/json',
-        'cache-control': 'no-store',
-      })
-      res.end(text)
+      cleanupClose()
+      if (!res.writableEnded && !res.destroyed) {
+        res.writeHead(upstream.status, {
+          'content-type': upstream.headers.get('content-type') ?? 'application/json',
+          'cache-control': 'no-store',
+        })
+        res.end(text)
+      }
       return
     }
+    cleanupClose()
+    if (clientAbort.signal.aborted) return
     sendJson(res, lastStatus, {
       error: {
         message: `pi-mistral-pool: every candidate key failed; last upstream said: ${lastBody.slice(0, 300)}`,
@@ -879,9 +920,14 @@ export function createPoolRuntime(config = {}) {
         return
       }
       if (url.pathname.startsWith('/v1')) {
+        const origin = req.headers.origin
+        if ((origin && !isAllowedOrigin(origin)) || req.headers['sec-fetch-site'] === 'cross-site') {
+          sendJson(res, 403, { error: 'forbidden origin' })
+          return
+        }
         readBody(req)
           .then(
-            (body) => serve(req, res, body).catch((error) => {
+            (body) => serve(req, res, body, url).catch((error) => {
               logger?.warn?.(`mistral-pool: serve failed: ${error?.message ?? error}`)
               sendJson(res, 500, { error: String(error?.message ?? error) })
             }),

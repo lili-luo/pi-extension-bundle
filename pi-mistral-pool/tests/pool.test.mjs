@@ -68,7 +68,7 @@ import {
   resolveMaxRequestImages,
 } from '../lib/adapter.js'
 import { streamDirectResponses } from '../lib/direct-stream.js'
-import { createPoolRuntime, forwardableHeaders, parseRequestUrl } from '../lib/proxy.js'
+import { createPoolRuntime, forwardableHeaders, isAllowedOrigin, parseRequestUrl } from '../lib/proxy.js'
 
 const key = (id, extra = {}) => ({
   id,
@@ -486,10 +486,18 @@ test('proxy rotates past a quota error, tracks usage, and answers 400 to malform
     for (const target of ['//[', '//', 'http://[::1']) {
       const raw = await sendRawHttpRequest(target)
       assert.match(raw, /^HTTP\/1\.1 400 Bad Request/)
+      assert.match(raw, /"bad request target"/)
     }
     const dash = await sendRawHttpRequest('/')
     assert.match(dash, /^HTTP\/1\.1 200 OK/)
+    const normal = await sendRawHttpRequest('/normal')
+    assert.match(normal, /^HTTP\/1\.1 404 Not Found/)
+    assert.equal(parseRequestUrl('/v1/responses')?.pathname, '/v1/responses')
+    assert.equal(parseRequestUrl(undefined)?.pathname, '/')
+    assert.equal(parseRequestUrl('/normal')?.pathname, '/normal')
     assert.equal(parseRequestUrl('//['), null)
+    assert.equal(parseRequestUrl('//'), null)
+    assert.equal(parseRequestUrl('http://[::1'), null)
   } finally {
     await runtime.dispose()
     await new Promise((done) => upstream.close(done))
@@ -796,4 +804,111 @@ test('MistralAdapter delegates to direct and acp handlers according to mode', as
   const out2 = []
   for await (const c of adapter.stream({ model: 'zai-glm-5-3' })) out2.push(c)
   assert.equal(out2[0].text, 'acp')
+})
+
+test('pool /v1 proxy rejects cross-origin browser callers, normalizes target URLs, and aborts upstream on client disconnect', async () => {
+  const seenUrls = []
+  let upstreamAborted = false
+  let releaseStream
+  const upstream = createServer((req, res) => {
+    seenUrls.push(req.url)
+    if (req.url === '/v1/slow') {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write('data: {"chunk":1}\n\n')
+      req.on('close', () => {
+        if (!res.writableEnded) upstreamAborted = true
+        releaseStream?.()
+      })
+      return
+    }
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ id: 'ok', usage: { prompt_tokens: 1, completion_tokens: 1 } }))
+  })
+  await new Promise((done) => upstream.listen(0, '127.0.0.1', done))
+
+  const home = await mkdtemp(join(tmpdir(), 'pool-proxy-harden-'))
+  await writeFile(
+    join(home, 'mistral-pool.json'),
+    JSON.stringify({
+      version: 1,
+      mode: 'direct',
+      billingProbe: false,
+      port: 0,
+      upstream: `http://127.0.0.1:${upstream.address().port}/`,
+      currentId: 'k1',
+      keys: [key('k1')],
+    }),
+  )
+  const runtime = createPoolRuntime({ home })
+  const { port } = await runtime.start()
+
+  try {
+    assert.equal(isAllowedOrigin(`http://127.0.0.1:${port}`), true)
+    assert.equal(isAllowedOrigin(`http://[::1]:${port}`), true)
+    assert.equal(isAllowedOrigin('https://evil.example'), false)
+    assert.equal(isAllowedOrigin('null'), false)
+
+    const evilOrigin = await fetch(`http://127.0.0.1:${port}/v1/responses`, {
+      method: 'POST',
+      headers: { origin: 'https://evil.example', 'content-type': 'text/plain' },
+      body: '{}',
+    })
+    assert.equal(evilOrigin.status, 403)
+
+    const nullOrigin = await fetch(`http://127.0.0.1:${port}/v1/responses`, {
+      method: 'POST',
+      headers: { origin: 'null', 'content-type': 'application/json' },
+      body: '{}',
+    })
+    assert.equal(nullOrigin.status, 403)
+
+    const crossSite = await fetch(`http://127.0.0.1:${port}/v1/responses`, {
+      method: 'POST',
+      headers: { 'sec-fetch-site': 'cross-site', 'content-type': 'application/json' },
+      body: '{}',
+    })
+    assert.equal(crossSite.status, 403)
+    assert.equal(seenUrls.length, 0)
+
+    const ok = await fetch(`http://127.0.0.1:${port}/v1/responses?foo=1`, {
+      method: 'POST',
+      headers: { origin: `http://127.0.0.1:${port}`, 'content-type': 'application/json' },
+      body: '{}',
+    })
+    assert.equal(ok.status, 200)
+
+    const okIpv6 = await fetch(`http://127.0.0.1:${port}/v1/./responses?bar=2`, {
+      method: 'POST',
+      headers: { origin: `http://[::1]:${port}`, 'content-type': 'application/json' },
+      body: '{}',
+    })
+    assert.equal(okIpv6.status, 200)
+    assert.deepEqual(seenUrls, ['/v1/responses?foo=1', '/v1/responses?bar=2'])
+
+    await new Promise((resolve, reject) => {
+      let timer
+      releaseStream = () => {
+        clearTimeout(timer)
+        resolve()
+      }
+      timer = setTimeout(resolve, 1500)
+      const socket = connect({ host: '127.0.0.1', port }, () => {
+        socket.write(`POST /v1/slow HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Length: 2\r\n\r\n{}`)
+      })
+      socket.on('data', (chunk) => {
+        if (chunk.toString('utf8').includes('chunk')) {
+          socket.destroy()
+        }
+      })
+      socket.on('error', (err) => {
+        clearTimeout(timer)
+        reject(err)
+      })
+    })
+    await new Promise((done) => setTimeout(done, 80))
+    assert.equal(upstreamAborted, true)
+  } finally {
+    await runtime.dispose()
+    if (upstream.listening) await new Promise((done) => upstream.close(done))
+  }
 })

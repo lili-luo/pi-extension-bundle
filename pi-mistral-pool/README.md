@@ -109,6 +109,8 @@ Running `/mistral` without arguments opens an interactive TUI menu (`select` / `
 ## Runtime Highlights
 
 - **Loopback MCP & 45s Relay**: Tools from Pi are exposed over per-session authenticated Streamable HTTP (`mcp_pi_<id>`). Tools running longer than `45s` return `[PI_RELAY]` and resume via `pi_await_result` before Vibe's `60s` `run_typescript` ceiling.
+- **Hardened ACP Permission Gate**: `session/request_permission` enforces exact `sessionId` matching, rejects `allow_always`-only prompts, and restricts auto-approval (`allow_once`) to `run_typescript`, `search_tool_functions`, and the session's `<serverName>_*` prefix.
+- **Hardened Loopback HTTP Listeners**: Both the `/v1` proxy and `McpBridge` return `400` on malformed request targets (`//[`, `//`, `http://[::1`) without throwing; the `/v1` proxy rejects cross-origin (`Origin` outside loopback or `Sec-Fetch-Site: cross-site`) callers with `403`, normalizes upstream target URLs, and aborts in-flight upstream requests on client disconnect.
 - **20-Image Budget & Reactive `400 / 3051` Offload**: Enforces the 20-image (or per-model `maxRequestImages`) budget and catches upstream `3051` image-limit errors before generation, offloading the oldest 4 images and retrying transparently without marking keys exhausted.
 - **Clean Shutdown**: `session_shutdown` tears down the HTTP proxy, billing/rate timers, `McpBridge`, and all `vibe-acp` child processes.
 

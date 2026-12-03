@@ -244,7 +244,7 @@ export class McpBridge {
         return reply({
           protocolVersion: version,
           capabilities: { tools: { listChanged: false } },
-          serverInfo: { name: 'pi-mistral-pool', version: '0.6.0' },
+          serverInfo: { name: 'pi-mistral-pool', version: '0.6.1' },
           instructions: 'Tools of the Pi session. Every call is executed by Pi under its permission policy.',
         })
       }
