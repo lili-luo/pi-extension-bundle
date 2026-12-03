@@ -1,6 +1,7 @@
 /**
  * Route health of one conversation: the shadow-degradation fingerprint that
- * decides whether a degraded Gemini 4 flagship (Argon or Carbon) answer is refused and re-asked.
+ * decides whether a degraded Gemini 4 flagship (Hydrogen, Neon, Carbon, or Argon)
+ * answer is refused and re-asked.
  * @module pi-antigravity-acp/route-health
  */
 
@@ -8,7 +9,7 @@
 import {
   evaluateDegradeFingerprint, isGemini4Flagship,
                                                                                   
-                                          
+                                                                   
 } from './usage-db.js'
 
 /** One recorded verdict together with the model and time that produced it. */
@@ -51,6 +52,7 @@ import {
 /** Route-health state and the evaluations that advance it. */
 export class RouteHealth {
            main         
+                   ceilings                          
   hasHealthyArgonCache = false
   consecutiveDegradedTurns = 0
   consecutiveBlockAlignedCache = 0
@@ -66,9 +68,11 @@ export class RouteHealth {
 
   /**
    * @param main - whether this is the session's main conversation.
+   * @param ceilings - reads the current per-family `fast_decode` ceilings on every evaluation.
    */
-  constructor(main         ) {
+  constructor(main         , ceilings                           = () => ({})) {
     this.main = main
+    this.ceilings = ceilings
   }
 
   /** Clear the per-turn marks at the start of one ACP turn; session-wide rolling state survives. */
@@ -79,12 +83,12 @@ export class RouteHealth {
   }
 
   /**
-   * A fresh object with the same `main` flag.
+   * A fresh object with the same `main` flag and ceiling source.
    * @param options - fields carried over instead of cleared.
    * @returns the replacement state.
    */
   reset(options                                             = {})              {
-    const next = new RouteHealth(this.main)
+    const next = new RouteHealth(this.main, this.ceilings)
     if (options.keep?.includes('interceptedSteps') === true) next.interceptedSteps = this.interceptedSteps
     if (options.keep?.includes('lastInterceptedState') === true) next.lastInterceptedState = this.lastInterceptedState
     return next
@@ -101,6 +105,7 @@ export class RouteHealth {
       ...(this.prevCacheRead !== undefined ? { prevCacheRead: this.prevCacheRead } : {}),
       ...(this.prevTotalInput !== undefined ? { prevTotalInput: this.prevTotalInput } : {}),
       priorBlockAlignedCount: this.consecutiveBlockAlignedCache,
+      fastDecodeWallTps: this.ceilings(),
     })
     if (!verdict.evaluated) return verdict
     if (verdict.contextTokens > 0) this.lastContextTokens = verdict.contextTokens

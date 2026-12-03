@@ -17,6 +17,9 @@ import { AsyncQueue, deferred,               } from './util.js'
 
 export { CALL_TOOL_NAME }
 
+/** TokenUsage carrying optional provider-measured output streaming duration in milliseconds. */
+                                                                
+
 const AGENT_RETRY_NOTICE = /^\s*⚠\s*(?:Error:\s*)?API error \(attempt \d+\)/i
 const AGENT_RETRY_PREFIX = /^\s*⚠\s*(?:e(?:r(?:r(?:o(?:r:?)?)?)?)?\s*)?(?:a(?:p(?:i(?:\s+e(?:r(?:r(?:o(?:r(?:\s*\((?:a(?:t(?:t(?:e(?:m(?:p(?:t(?:\s*\d*)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?$/i
 const WARNING_PREFIX = /^\s*⚠(?:\s*e(?:r(?:r(?:o(?:r:?)?)?)?)?)?\s*$/i
@@ -26,6 +29,8 @@ const NETWORK_ISSUE_MESSAGE = 'There was a network issue connecting to the serve
 const NETWORK_ISSUE_HEAD = 'there was a network issue connecting to the server, please try again'
 const HIGH_TRAFFIC_MESSAGE = 'Our servers are experiencing high traffic right now, please try again in a minute.'
 const HIGH_TRAFFIC_HEAD = 'our servers are experiencing high traffic right now, please try again in a minute'
+/** Terminal 429 overload notice agy 1.5.22+ streams as message text after exhausting its internal retries. */
+const RESOURCE_EXHAUSTED_PREFIX = 'RESOURCE_EXHAUSTED'
 
 /** Classification of a buffered `agent_message_chunk` sequence against agy's status notices. */
                                 
@@ -82,6 +87,16 @@ export function classifyAgentNotice(raw        , final = false)                 
   if (outputLimit === 'drop') return { kind: 'drop' }
   if (outputLimit === 'hold') return final ? { kind: 'emit' } : { kind: 'hold' }
   if (AGENT_RETRY_NOTICE.test(raw)) return { kind: 'drop' }
+  const exhaustedBody = raw.trim().replace(/^⚠\s*(?:Error:\s*)?/i, '')
+  if (raw.includes('⚠') && /^RESOURCE_EXHAUSTED\b/i.test(exhaustedBody)) {
+    // agy's terminal notice after its own retry loop; hold until the line ends.
+    const lineEnded = /\n/.test(raw.slice(raw.search(/RESOURCE_EXHAUSTED/i)))
+    if (!final && !lineEnded) return { kind: 'hold' }
+    return { kind: 'error', code: 'RATE_LIMIT', message: (exhaustedBody.split('\n')[0] ?? exhaustedBody).trim() }
+  }
+  if (!final && raw.includes('⚠') && exhaustedBody.length > 0 && RESOURCE_EXHAUSTED_PREFIX.startsWith(exhaustedBody.toUpperCase())) {
+    return { kind: 'hold' }
+  }
   if (!final && (WARNING_PREFIX.test(raw) || AGENT_RETRY_PREFIX.test(raw.trim()))) {
     return { kind: 'hold' }
   }
@@ -137,6 +152,12 @@ export const CALL_TOOL             = {
                                          
  
 
+/** One MCP tool permission refusal observed during an ACP turn. */
+                                      
+                       
+                         
+ 
+
 /** Maximum in-place continuation prompts sent per turn when `agy` ends a turn right after a native permission denial. */
 export const MAX_PERMISSION_CONTINUATIONS = 2
 
@@ -183,6 +204,8 @@ export class AcpTurn {
   permissionContinuations = 0
            pendingNativeDenials                           = []
   lastNativeDenial                                    
+  /** Most recent MCP tool permission denial in this turn, so a zero-output abort surfaces PERMISSION_DENIED instead of EMPTY_RESPONSE. */
+  lastMcpDenial                                 
   finished = false
   relaying = false
   produced = false
@@ -257,12 +280,22 @@ export class AcpTurn {
     this.lastNativeDenial = denial
   }
 
+  /**
+   * Record one refused MCP tool permission request so a subsequent zero-output
+   * `end_turn` surfaces `PERMISSION_DENIED` rather than retrying as `EMPTY_RESPONSE`.
+   * @param denial - the refused MCP tool details.
+   */
+  noteMcpDenial(denial                     )       {
+    this.lastMcpDenial = denial
+  }
+
   /** Register one agent tool call. */
   park(name        , args                         )             {
     const held = this.recoverNoticeHold()
     if (held.length > 0 && !this.relaying) this.events.push({ kind: 'text', text: held })
     this.agentFailure = undefined
     this.pendingNativeDenials.length = 0
+    this.lastMcpDenial = undefined
     const call             = {
       id: ToolCallId(`agy_${this.turnTag}_${++this.nextCall}`),
       name,
@@ -327,6 +360,7 @@ export class AcpTurn {
     if (combined.trim().length > 0) {
       this.agentFailure = undefined
       this.pendingNativeDenials.length = 0
+      this.lastMcpDenial = undefined
     }
     if (!this.relaying) this.events.push({ kind: 'text', text: combined })
   }
@@ -352,6 +386,7 @@ export class AcpTurn {
     if (held.trim().length > 0) {
       this.agentFailure = undefined
       this.pendingNativeDenials.length = 0
+      this.lastMcpDenial = undefined
     }
     return this.relaying ? '' : held
   }
@@ -403,12 +438,12 @@ function summarizeNativeBuiltinToolUpdate(update                  )             
                                                                                                       
                 
                                                                    
-                                                                                                                                      
+                                                                                                                                                         
                                                                         
  
 
 /** Map one completed prompt or step sample to disjoint token usage. */
-export function toTokenUsage(usage                          , calls = 1)                         {
+export function toTokenUsage(usage                          , calls = 1, decodeMs         )                              {
   if (usage === undefined) return undefined
   const scale = Math.max(1, calls)
   const input = Math.max(0, Math.round((usage.inputTokens ?? 0) / scale))
@@ -424,6 +459,7 @@ export function toTokenUsage(usage                          , calls = 1)        
     ...usage.cachedReadTokens !== undefined || cacheRead > 0 ? { cacheReadTokens: cacheRead } : {},
     ...cacheWrite > 0 ? { cacheWriteTokens: cacheWrite } : {},
     ...reasoning !== undefined && reasoning > 0 ? { reasoningTokens: reasoning } : {},
+    ...decodeMs !== undefined && Number.isFinite(decodeMs) && decodeMs > 0 ? { decodeMs: Math.round(decodeMs) } : {},
     totalTokens: input + cacheRead + cacheWrite + output,
   }
 }
@@ -518,7 +554,7 @@ export async function * pumpStep(turn         , host          , signal          
         }
         const stepSample = await host.consumeStepUsage?.({ final: false })
         if (stepSample !== undefined) {
-          const usage = toTokenUsage(stepSample.usage, stepSample.calls)
+          const usage = toTokenUsage(stepSample.usage, stepSample.calls, stepSample.decodeMs)
           if (usage !== undefined) yield { type: 'usage', usage }
         }
         turn.toolSteps++
@@ -577,9 +613,9 @@ export async function * pumpStep(turn         , host          , signal          
         const calls = turn.toolSteps + turn.continuations + turn.permissionContinuations + 1
         host.recordUsage(event.result.usage, calls)
         const finalSample = await host.consumeStepUsage?.({ final: true })
-        let usage                        
+        let usage                             
         if (finalSample !== undefined) {
-          usage = toTokenUsage(finalSample.usage, finalSample.calls)
+          usage = toTokenUsage(finalSample.usage, finalSample.calls, finalSample.decodeMs)
         } else if (turn.emittedCalls > 0 && event.result.usage !== undefined) {
           const total = event.result.usage
           const remInput = Math.max(0, (total.inputTokens ?? 0) - turn.emittedRaw.inputTokens)
@@ -601,6 +637,13 @@ export async function * pumpStep(turn         , host          , signal          
           usage = toTokenUsage(event.result.usage, calls)
         }
         if (usage !== undefined) yield { type: 'usage', usage }
+        if (stop === 'end_turn' && !turn.produced && turn.lastMcpDenial !== undefined) {
+          const d = turn.lastMcpDenial
+          throw new LlmError(
+            labeled('PERMISSION_DENIED', `Antigravity MCP tool call refused (${d.tool}: ${d.reason})`),
+            'PERMISSION_DENIED',
+          )
+        }
         if (stop === 'end_turn' && !turn.produced) {
           throw new LlmError(labeled('EMPTY_RESPONSE', 'Antigravity ended the turn without visible output'), 'EMPTY_RESPONSE')
         }

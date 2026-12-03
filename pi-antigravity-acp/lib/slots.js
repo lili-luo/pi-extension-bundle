@@ -81,15 +81,20 @@ export function rebaseSlot(slot             , layout               )          {
 }
 
 /**
- * Whether upstream marked one model disabled on an account.
+ * Whether upstream marked one model disabled on an account. Gemini 4 flagship
+ * families (`gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-argon`)
+ * are listed by family name, so one family entry covers every variant of that family.
  * @param slot - account slot.
  * @param model - model asked about.
  * @returns true when the account's own report disables the model.
  */
 export function slotDisablesModel(slot             , model        )          {
   return slot.disabledModels?.some(entry => entry === model
+    || model.startsWith(`${entry}-`)
     || (/argon/i.test(entry) && /argon/i.test(model))
-    || (/carbon/i.test(entry) && /carbon/i.test(model))) === true
+    || (/carbon/i.test(entry) && /carbon/i.test(model))
+    || (/hydrogen/i.test(entry) && /hydrogen/i.test(model))
+    || (/neon/i.test(entry) && /neon/i.test(model))) === true
 }
 
 /**

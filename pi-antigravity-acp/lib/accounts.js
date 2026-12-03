@@ -7,7 +7,7 @@
 import { existsSync, mkdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-                                                 
+                                                             
 import { decodeStoredCredential, readStoredCredentialRaw } from './credential.js'
 import { defaultHome, prepareHome,                    } from './preflight.js'
 
@@ -409,6 +409,11 @@ export function accountEnv(layout               , platform                  = pr
   const env                    = { ...layout.env }
   if (!layout.system) {
     env.HOME = layout.homeDir
+    if (platform === 'win32') {
+      env.USERPROFILE = layout.homeDir
+      env.APPDATA = join(layout.homeDir, 'AppData', 'Roaming')
+      env.LOCALAPPDATA = join(layout.homeDir, 'AppData', 'Local')
+    }
     if (platform === 'linux') env.DBUS_SESSION_BUS_ADDRESS = `unix:path=${join(layout.root ?? layout.homeDir, '.no-dbus-session')}`
   }
   return env
@@ -460,15 +465,17 @@ function shellQuote(value        )         {
  * @param layout - account layout.
  * @param run - helper command runner.
  * @param platform - target platform, injectable for tests.
+ * @param engineMode - active ACP engine mode (`'native'` by default).
  * @returns true when a new keychain had to be created.
  */
 export async function ensureLayout(
   layout               ,
   run               ,
   platform                  = process.platform,
+  engineMode             = 'native',
 )                   {
   mkdirSync(layout.homeDir, { recursive: true })
-  prepareHome(layout.geminiDir, layout.homeDir)
+  prepareHome(layout.geminiDir, layout.homeDir, engineMode)
   if (layout.system || platform !== 'darwin') return false
   return ensureLoginKeychain(layout, run)
 }

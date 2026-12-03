@@ -6,12 +6,12 @@
 import { appendFileSync, mkdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent'
-import { accountVisibleModels } from './accounts.ts'
+import { accountVisibleModels, pluginHome } from './accounts.ts'
 import { FALLBACK_MODELS } from './catalog.ts'
 import { loadConfigFile, saveConfigFile, type AccountProfile, type Config } from './config.ts'
 import { CONFIG_VERSION, migrateConfig, normalizeAccounts, storedEqual, type MigrationResult } from './migrate.ts'
 import { registerAntigravityExtension, resolveInlineImage } from './pi-bridge.ts'
-import { defaultHome } from './preflight.ts'
+import { defaultHome, reapOrphanAntigravityProcesses } from './preflight.ts'
 import { AntigravityRuntime } from './runtime.ts'
 import { createNodeAcpSpawner, createNodeCommandRunner } from './subprocess.ts'
 
@@ -81,9 +81,17 @@ export default function (pi: ExtensionAPI): void {
 
   const logBase = effectiveConfig.home.length > 0 ? effectiveConfig.home : defaultHome()
   const logPath = join(logBase, 'extension.log')
+  const info = (message: string): void => appendLog(logPath, 'INFO', message)
   const warn = (message: string): void => appendLog(logPath, 'WARN', message)
   if (loaded.warning !== undefined) warn(loaded.warning)
   for (const warning of migrated.warnings) warn(warning)
+
+  const reapRoots = [
+    pluginHome(effectiveConfig.home),
+    ...effectiveConfig.accounts.map(account => account.home).filter(h => h.length > 0),
+  ]
+  const reaped = reapOrphanAntigravityProcesses(reapRoots)
+  if (reaped > 0) info(`antigravity-acp: reaped ${reaped} orphan Antigravity ACP process(es)`)
 
   if (loaded.existed && migrated.changed) {
     try {
@@ -99,6 +107,7 @@ export default function (pi: ExtensionAPI): void {
   }
 
   let refreshProviderFn: (() => void) | undefined
+  let isSubagentFn: ((sessionId: string) => boolean) | undefined
 
   const runtime = new AntigravityRuntime({
     config: effectiveConfig,
@@ -107,15 +116,17 @@ export default function (pi: ExtensionAPI): void {
     readImage: resolveInlineImage,
     canReadImages: () => true,
     log: {
-      info: message => appendLog(logPath, 'INFO', message),
+      info,
       warn,
     },
     onModelsChanged: () => {
       refreshProviderFn?.()
     },
+    isSubagentSession: sessionId => isSubagentFn?.(sessionId) ?? false,
     autoRefreshOnBoot: false,
   })
 
   const bridge = registerAntigravityExtension(pi, runtime, configState)
   refreshProviderFn = bridge.refreshProvider
+  isSubagentFn = bridge.isSubagentSession
 }

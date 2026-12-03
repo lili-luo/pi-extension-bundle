@@ -16,6 +16,7 @@ export interface PersistedSessionEntry {
   acpSessionId: string
   accountId: string
   engineMode?: EngineMode
+  promptCloak?: boolean
   sessionCwd?: string
   systemHash: string
   knownIds: string[]
@@ -79,11 +80,13 @@ export class SessionStore {
           || !Array.isArray(rec['knownIds'])
         ) continue
         const engineMode = asEngineMode(rec['engineMode'])
+        const promptCloak = typeof rec['promptCloak'] === 'boolean' ? rec['promptCloak'] : undefined
         const sessionCwd = typeof rec['sessionCwd'] === 'string' && rec['sessionCwd'].length > 0 ? rec['sessionCwd'] : undefined
         this.entries.set(hostId, {
           acpSessionId: rec['acpSessionId'],
           accountId: rec['accountId'],
           ...(engineMode !== undefined ? { engineMode } : {}),
+          ...(promptCloak !== undefined ? { promptCloak } : {}),
           ...(sessionCwd !== undefined ? { sessionCwd } : {}),
           systemHash: rec['systemHash'],
           knownIds: rec['knownIds'].filter((x): x is string => typeof x === 'string'),

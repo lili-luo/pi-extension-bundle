@@ -56,6 +56,8 @@ export class McpBridge {
                    router              
                    options                  
           server                    
+          starting                           
+          closed = false
           port = 0
                    openResponses = new Set                ()
                    handshakes = new Set        ()
@@ -77,7 +79,13 @@ export class McpBridge {
 
   /** Bind the loopback listener on an ephemeral port. */
   async start()                {
+    if (this.closed) throw new Error('MCP bridge was closed')
     if (this.server !== undefined) return
+    this.starting ??= this.listenOnce().finally(() => { this.starting = undefined })
+    return this.starting
+  }
+
+          async listenOnce()                {
     const server = createServer((req, res) => {
       void this.handle(req, res).catch((error         ) => {
         this.options.log?.(`mcp: request failed: ${error instanceof Error ? error.message : String(error)}`)
@@ -102,12 +110,20 @@ export class McpBridge {
         resolve()
       })
     })
+    if (this.closed) {
+      await new Promise      (resolve => server.close(() => resolve()))
+      throw new Error('MCP bridge closed during startup')
+    }
     this.port = (server.address()               ).port
     this.server = server
   }
 
   /** Close every open call stream and the listener. */
   async close()                {
+    this.closed = true
+    if (this.starting !== undefined) {
+      await this.starting.catch(() => undefined)
+    }
     const server = this.server
     this.server = undefined
     for (const res of this.openResponses) res.destroy()
@@ -185,7 +201,7 @@ export class McpBridge {
         return reply({
           protocolVersion: version,
           capabilities: { tools: { listChanged: false } },
-          serverInfo: { name: 'pi', version: '0.5.0' },
+          serverInfo: { name: 'pi', version: '0.6.0' },
           instructions: 'Tools of the Pi coding session. Every call is executed by the host harness under its own permission policy.',
         })
       }

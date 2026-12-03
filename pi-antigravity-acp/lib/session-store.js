@@ -16,6 +16,7 @@ const MAX_PERSISTED_SESSIONS = 128
                       
                    
                          
+                       
                      
                     
                     
@@ -79,11 +80,13 @@ export class SessionStore {
           || !Array.isArray(rec['knownIds'])
         ) continue
         const engineMode = asEngineMode(rec['engineMode'])
+        const promptCloak = typeof rec['promptCloak'] === 'boolean' ? rec['promptCloak'] : undefined
         const sessionCwd = typeof rec['sessionCwd'] === 'string' && rec['sessionCwd'].length > 0 ? rec['sessionCwd'] : undefined
         this.entries.set(hostId, {
           acpSessionId: rec['acpSessionId'],
           accountId: rec['accountId'],
           ...(engineMode !== undefined ? { engineMode } : {}),
+          ...(promptCloak !== undefined ? { promptCloak } : {}),
           ...(sessionCwd !== undefined ? { sessionCwd } : {}),
           systemHash: rec['systemHash'],
           knownIds: rec['knownIds'].filter((x)              => typeof x === 'string'),

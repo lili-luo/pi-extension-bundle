@@ -7,9 +7,10 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
+import { DEFAULT_FAST_DECODE_WALL_TPS, type FastDecodeCeilings } from './usage-db.ts'
 
 /** Reasoning effort ids accepted by the Antigravity ACP `thought_level` option. */
-export const EFFORTS = ['low', 'medium', 'high'] as const
+export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const
 /** One Antigravity reasoning effort. */
 export type Effort = typeof EFFORTS[number]
 
@@ -45,14 +46,15 @@ export interface AccountProfile {
 }
 
 /**
- * What the route-health fingerprint may do with a Gemini 4 flagship (Argon or
- * Carbon) step it flags:
+ * What the route-health fingerprint may do with a Gemini 4 flagship (Hydrogen,
+ * Neon, Carbon, or Argon) step it flags:
  * - `observe`: record and display the verdict only; never refuse an answer or a tool call.
  * - `truncation`: refuse and re-answer only when the billed input was cut to the
  *   128K ceiling (`context_truncated`), the one signal that proves the model did
  *   not see the request; speed, cache-granularity, and shallow-thought signals
  *   are recorded only.
- * - `legacy`: refuse and re-answer on any degraded verdict (score >= 3).
+ * - `legacy`: refuse and re-answer on any degraded verdict (128K truncation, or
+ *   two distinct signals on one step).
  */
 export const DEGRADE_ACTIONS = ['observe', 'truncation', 'legacy'] as const
 /** One route-health intervention level. */
@@ -69,6 +71,17 @@ export type DegradeAction = typeof DEGRADE_ACTIONS[number]
 export const ENGINE_MODES = ['bridge', 'native'] as const
 /** One Antigravity ACP agent engine mode. */
 export type EngineMode = typeof ENGINE_MODES[number]
+
+/**
+ * How plan quota and account metadata are queried:
+ * - `cli`: run `agy -p /usage --output-format json` only, without reading or
+ *   replaying OAuth tokens outside the official CLI.
+ * - `cloudcode`: read stored OAuth tokens directly against Cloud Code PA
+ *   (`loadCodeAssist`, `retrieveUserQuotaSummary`, `fetchAvailableModels`).
+ */
+export const QUOTA_SOURCES = ['cli', 'cloudcode'] as const
+/** One quota query source mode. */
+export type QuotaSource = typeof QUOTA_SOURCES[number]
 
 /** Validated extension configuration. */
 export interface Config {
@@ -110,6 +123,10 @@ export interface Config {
   maxLiveSessions: number
   /** Idle time after which an inactive ACP session is closed. */
   idleSessionTtlMs: number
+  /** Idle time after which an inactive subagent ACP session is closed. */
+  subagentSessionTtlMs: number
+  /** Idle time after which an account's ACP process is stopped when it serves no session. */
+  idleProcessTtlMs: number
   /** Window that groups parallel tool calls into one step. */
   parkSettleMs: number
   /** Settle delay in ms after a cold-session `session/set_config_option` switch before sending `session/prompt`. */
@@ -124,10 +141,16 @@ export interface Config {
   warmup: boolean
   /** Minimum interval between quota refreshes through Cloud Code / `agy -p /usage`. */
   quotaTtlMs: number
-  /** Intervention level of the Gemini 4 flagship (Argon / Carbon) route-health fingerprint; see {@link DEGRADE_ACTIONS}. */
+  /** Intervention level of the Gemini 4 flagship (Hydrogen / Neon / Carbon / Argon) route-health fingerprint; see {@link DEGRADE_ACTIONS}. */
   degradeAction: DegradeAction
+  /** Per-family wall-clock decode ceilings (tok/s) of the `fast_decode` signal; `0` disables it for that family. */
+  fastDecodeWallTps: FastDecodeCeilings
   /** Agent engine mode (`bridge` or `native`); see {@link ENGINE_MODES}. */
   engineMode: EngineMode
+  /** Whether to rewrite known host prompt sentences and insert zero-width spaces into prose words in `bridge` mode (ignored in `native` mode). */
+  promptCloak: boolean
+  /** How plan quota is queried (`cli` or `cloudcode`); see {@link QUOTA_SOURCES}. */
+  quotaSource: QuotaSource
 }
 
 /**
@@ -236,6 +259,19 @@ function parseAccountEntry(raw: unknown): AccountProfile | undefined {
   return profile
 }
 
+function parseFastDecodeWallTps(raw: unknown): FastDecodeCeilings {
+  const rec = isRecord(raw) ? raw : {}
+  const numOrDefault = (val: unknown, fallback: number): number => (
+    typeof val === 'number' && Number.isFinite(val) ? Math.max(0, val) : fallback
+  )
+  return {
+    hydrogen: numOrDefault(rec.hydrogen, DEFAULT_FAST_DECODE_WALL_TPS.hydrogen),
+    neon: numOrDefault(rec.neon, DEFAULT_FAST_DECODE_WALL_TPS.neon),
+    carbon: numOrDefault(rec.carbon, DEFAULT_FAST_DECODE_WALL_TPS.carbon),
+    argon: numOrDefault(rec.argon, DEFAULT_FAST_DECODE_WALL_TPS.argon),
+  }
+}
+
 /**
  * Default configuration baseline when no persisted file exists.
  * @returns validated baseline configuration.
@@ -255,7 +291,9 @@ export function defaultConfig(): Config {
     autoPatch: true,
     patchScript: '',
     maxLiveSessions: 16,
-    idleSessionTtlMs: 30 * 60_000,
+    idleSessionTtlMs: 480_000,
+    subagentSessionTtlMs: 45_000,
+    idleProcessTtlMs: 180_000,
     parkSettleMs: 250,
     coldSwitchSettleMs: 80,
     keepAliveMs: 15_000,
@@ -264,7 +302,10 @@ export function defaultConfig(): Config {
     warmup: true,
     quotaTtlMs: 120_000,
     degradeAction: 'truncation',
-    engineMode: 'bridge',
+    fastDecodeWallTps: { ...DEFAULT_FAST_DECODE_WALL_TPS },
+    engineMode: 'native',
+    promptCloak: true,
+    quotaSource: 'cli',
   }
 }
 
@@ -307,6 +348,8 @@ export function validateConfig(raw: unknown): Config {
     patchScript: stringValue(rec.patchScript, base.patchScript),
     maxLiveSessions: intInRange(rec.maxLiveSessions, 1, 64, base.maxLiveSessions),
     idleSessionTtlMs: intInRange(rec.idleSessionTtlMs, 10_000, Number.MAX_SAFE_INTEGER, base.idleSessionTtlMs),
+    subagentSessionTtlMs: intInRange(rec.subagentSessionTtlMs, 5_000, Number.MAX_SAFE_INTEGER, base.subagentSessionTtlMs),
+    idleProcessTtlMs: intInRange(rec.idleProcessTtlMs, 10_000, Number.MAX_SAFE_INTEGER, base.idleProcessTtlMs),
     parkSettleMs: intInRange(rec.parkSettleMs, 0, 5_000, base.parkSettleMs),
     coldSwitchSettleMs: intInRange(rec.coldSwitchSettleMs, 0, 2_000, base.coldSwitchSettleMs),
     keepAliveMs: intInRange(rec.keepAliveMs, 1_000, Number.MAX_SAFE_INTEGER, base.keepAliveMs),
@@ -315,7 +358,10 @@ export function validateConfig(raw: unknown): Config {
     warmup: booleanValue(rec.warmup, base.warmup),
     quotaTtlMs: intInRange(rec.quotaTtlMs, 5_000, Number.MAX_SAFE_INTEGER, base.quotaTtlMs),
     degradeAction: asDegradeAction(rec.degradeAction) ?? base.degradeAction,
+    fastDecodeWallTps: parseFastDecodeWallTps(rec.fastDecodeWallTps),
     engineMode: asEngineMode(rec.engineMode) ?? base.engineMode,
+    promptCloak: booleanValue(rec.promptCloak, base.promptCloak),
+    quotaSource: asQuotaSource(rec.quotaSource) ?? base.quotaSource,
   }
   if (rec.useSystemAccount !== undefined) out.useSystemAccount = rec.useSystemAccount
   if (rec.systemProfile !== undefined) out.systemProfile = rec.systemProfile
@@ -647,4 +693,13 @@ export function asDegradeAction(value: unknown): DegradeAction | undefined {
  */
 export function asEngineMode(value: unknown): EngineMode | undefined {
   return typeof value === 'string' && (ENGINE_MODES as readonly string[]).includes(value) ? value as EngineMode : undefined
+}
+
+/**
+ * Narrow an arbitrary id to a quota query source.
+ * @param value - requested quota source id.
+ * @returns the quota source, or undefined when it is not one of {@link QUOTA_SOURCES}.
+ */
+export function asQuotaSource(value: unknown): QuotaSource | undefined {
+  return typeof value === 'string' && (QUOTA_SOURCES as readonly string[]).includes(value) ? value as QuotaSource : undefined
 }

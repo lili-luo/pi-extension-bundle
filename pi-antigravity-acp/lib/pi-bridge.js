@@ -22,7 +22,6 @@ import {
                         
                                    
                
-                    
                
              
                             
@@ -49,25 +48,25 @@ import {
   envWithProxy,
   loginCommand,
   proxyUrlFromEnv,
-  SYSTEM_ACCOUNT_ID,
 } from './accounts.js'
 import {
   asDegradeAction,
   asEffort,
   asEngineMode,
+  asQuotaSource,
   DEGRADE_ACTIONS,
   EFFORTS,
   ENGINE_MODES,
-  getConfigPath,
   importFromDshConfig,
+  QUOTA_SOURCES,
   saveConfigFile,
                       
               
                      
               
-                  
+                   
 } from './config.js'
-                                                                                                            
+                                                                                               
 import { CONFIG_VERSION } from './migrate.js'
 import { resolveAgyBinary } from './preflight.js'
                                                
@@ -107,9 +106,11 @@ export function mapPiReasoningToEffort(reasoning                    )           
     case 'medium':
       return 'medium'
     case 'high':
-    case 'xhigh':
-    case 'max':
       return 'high'
+    case 'xhigh':
+      return 'xhigh'
+    case 'max':
+      return 'max'
     default:
       return asEffort(reasoning)
   }
@@ -134,6 +135,8 @@ export function buildPiModels(runtime                    )                      
           low: efforts.includes('low') ? 'low' : null,
           medium: efforts.includes('medium') ? 'medium' : null,
           high: efforts.includes('high') ? 'high' : null,
+          ...(efforts.includes('xhigh') ? { xhigh: 'xhigh' } : {}),
+          ...(efforts.includes('max') ? { max: 'max' } : {}),
         },
       } : {}),
       input: ['text', 'image'],
@@ -729,6 +732,14 @@ export function parseContextTokens(raw        )                     {
   return Number.isInteger(num) && num >= 0 && num <= 1_048_576 ? num : undefined
 }
 
+/** Parse `/agy cloak` boolean aliases (`on|true|1|yes` and `off|false|0|no`). */
+export function parseCloakToggle(raw        )                      {
+  const lower = raw.trim().toLowerCase()
+  if (lower === 'on' || lower === 'true' || lower === '1' || lower === 'yes') return true
+  if (lower === 'off' || lower === 'false' || lower === '0' || lower === 'no') return false
+  return undefined
+}
+
 function formatFooterStatus(runtime                    , modelId         )         {
   const mode = runtime.engineMode()
   const effort = runtime.defaultEffort()
@@ -741,7 +752,7 @@ function formatFooterStatus(runtime                    , modelId         )      
 function formatStatusReport(status               )         {
   const lines = [
     `Provider: ${status.displayName} (state: ${status.state})`,
-    `Mode: ${status.engineMode} | Default effort: ${status.defaultEffort} | Context: ${status.contextWindow.toLocaleString()} (${status.configuredContextWindow === 0 ? 'auto' : 'fixed'}) | Degrade: ${status.degradeAction}`,
+    `Mode: ${status.engineMode} | Cloak: ${status.promptCloak ? 'on' : 'off'} | Quota: ${status.quotaSource} | Default effort: ${status.defaultEffort} | Context: ${status.contextWindow.toLocaleString()} (${status.configuredContextWindow === 0 ? 'auto' : 'fixed'}) | Degrade: ${status.degradeAction}`,
     `CLI: ${status.binary ?? 'not yet resolved'}${status.version ? ` (${status.version})` : ''}`,
     `Unlock: ${status.unlock ? `${status.unlock.status} (${status.unlock.detail})` : 'pending first run'}`,
     `Models (${status.models.length}): ${status.models.map(m => m.id).join(', ')}`,
@@ -811,11 +822,13 @@ export function registerAntigravityExtension(
 )   
                              
                                                                               
+                                                   
   {
   const providerId = configState.config.provider
   let activeSessionId                    
   let activeCwd                    
   let disposed = false
+  const subagentSessionIds = new Set        ()
 
   const streamSimple = createPiStreamSimple({
     runtime,
@@ -877,7 +890,7 @@ export function registerAntigravityExtension(
   }
 
   const applySettingPatch = (
-    patch                                                                                           ,
+    patch                                                                                                                           ,
     ctx                  ,
   )       => {
     configState.config = {
@@ -1164,8 +1177,10 @@ export function registerAntigravityExtension(
       const choice = await ctx.ui.select('Antigravity ACP (/agy)', [
         'status — Show runtime, binary, models, and accounts',
         'quota — Inspect plan quota & entitlements',
-        'mode — Switch engine mode (bridge / native)',
-        'effort — Set default reasoning effort (low / medium / high)',
+        'quota-source — Switch quota source (cli / cloudcode)',
+        'mode — Switch engine mode (native / bridge)',
+        'cloak — Toggle bridge prompt cloaking (on / off)',
+        'effort — Set default reasoning effort (low / medium / high / xhigh / max)',
         'context — Set context window override (auto / 256k / 512k / 1m)',
         'degrade — Set anti-degrade policy (off / truncation / strict)',
         'accounts — Manage multi-account pool & import from DSH',
@@ -1243,7 +1258,7 @@ export function registerAntigravityExtension(
         return
       }
       if (target === undefined && ctx.hasUI) {
-        const picked = await ctx.ui.select(`Engine mode (current: ${runtime.engineMode()})`, ['bridge', 'native'])
+        const picked = await ctx.ui.select(`Engine mode (current: ${runtime.engineMode()})`, ['native', 'bridge'])
         if (!picked) return
         target = asEngineMode(picked)
       }
@@ -1253,6 +1268,46 @@ export function registerAntigravityExtension(
       }
       applySettingPatch({ engineMode: target }, ctx)
       ctx.ui.notify(`Antigravity engine mode set to "${target}".`, 'info')
+      return
+    }
+
+    if (cmd === 'cloak') {
+      let target = rest[0] ? parseCloakToggle(rest[0]) : undefined
+      if (rest[0] && target === undefined) {
+        ctx.ui.notify('Invalid cloak value. Expected: on | off', 'error')
+        return
+      }
+      if (target === undefined && ctx.hasUI) {
+        const picked = await ctx.ui.select(`Bridge prompt cloaking (current: ${runtime.promptCloak() ? 'on' : 'off'})`, ['on', 'off'])
+        if (!picked) return
+        target = parseCloakToggle(picked)
+      }
+      if (target === undefined) {
+        ctx.ui.notify(`Current promptCloak: ${runtime.promptCloak() ? 'on' : 'off'} (active in bridge mode only)`, 'info')
+        return
+      }
+      applySettingPatch({ promptCloak: target }, ctx)
+      ctx.ui.notify(`Antigravity bridge prompt cloaking set to "${target ? 'on' : 'off'}".`, 'info')
+      return
+    }
+
+    if (cmd === 'quota-source') {
+      let target                          = rest[0] ? asQuotaSource(rest[0].toLowerCase()) : undefined
+      if (rest[0] && target === undefined) {
+        ctx.ui.notify(`Invalid quota source "${rest[0]}". Expected: ${QUOTA_SOURCES.join(', ')}`, 'error')
+        return
+      }
+      if (target === undefined && ctx.hasUI) {
+        const picked = await ctx.ui.select(`Quota source (current: ${runtime.quotaSource()})`, [...QUOTA_SOURCES])
+        if (!picked) return
+        target = asQuotaSource(picked)
+      }
+      if (target === undefined) {
+        ctx.ui.notify(`Current quotaSource: ${runtime.quotaSource()}`, 'info')
+        return
+      }
+      applySettingPatch({ quotaSource: target }, ctx)
+      ctx.ui.notify(`Antigravity quota source set to "${target}".`, 'info')
       return
     }
 
@@ -1341,20 +1396,22 @@ export function registerAntigravityExtension(
       return
     }
 
-    ctx.ui.notify('Unknown /agy subcommand. Available: status, quota, accounts, mode, effort, context, degrade, refresh, patch', 'warning')
+    ctx.ui.notify('Unknown /agy subcommand. Available: status, quota, quota-source, accounts, mode, cloak, effort, context, degrade, refresh, patch', 'warning')
   }
 
   pi.registerCommand('agy', {
-    description: 'Manage Antigravity ACP provider (status, quota, accounts, mode, effort, context, degrade, refresh, patch)',
+    description: 'Manage Antigravity ACP provider (status, quota, quota-source, accounts, mode, cloak, effort, context, degrade, refresh, patch)',
     getArgumentCompletions: (prefix) => {
       const trimmed = prefix.trimStart()
       const parts = trimmed.split(/\s+/)
       const top = [
         { value: 'status', label: 'status — Provider and accounts status' },
         { value: 'quota', label: 'quota — Plan quota & entitlements' },
+        { value: 'quota-source', label: 'quota-source — Switch cli | cloudcode' },
         { value: 'accounts', label: 'accounts — Manage account pool' },
-        { value: 'mode', label: 'mode — Switch bridge | native' },
-        { value: 'effort', label: 'effort — Default low | medium | high' },
+        { value: 'mode', label: 'mode — Switch native | bridge' },
+        { value: 'cloak', label: 'cloak — Toggle bridge prompt cloaking (on | off)' },
+        { value: 'effort', label: 'effort — Default low | medium | high | xhigh | max' },
         { value: 'context', label: 'context — Context window tokens (0/256k/512k/1m)' },
         { value: 'degrade', label: 'degrade — off | warn | truncation | strict' },
         { value: 'refresh', label: 'refresh — Refresh models & quotas' },
@@ -1366,7 +1423,13 @@ export function registerAntigravityExtension(
       const sub = parts[0] .toLowerCase()
       const arg = parts[1] ?? ''
       if (sub === 'mode') {
-        return ['bridge', 'native'].filter(v => v.startsWith(arg)).map(v => ({ value: `mode ${v}`, label: v }))
+        return ['native', 'bridge'].filter(v => v.startsWith(arg)).map(v => ({ value: `mode ${v}`, label: v }))
+      }
+      if (sub === 'cloak') {
+        return ['on', 'off'].filter(v => v.startsWith(arg)).map(v => ({ value: `cloak ${v}`, label: v }))
+      }
+      if (sub === 'quota-source') {
+        return [...QUOTA_SOURCES].filter(v => v.startsWith(arg)).map(v => ({ value: `quota-source ${v}`, label: v }))
       }
       if (sub === 'effort') {
         return [...EFFORTS].filter(v => v.startsWith(arg)).map(v => ({ value: `effort ${v}`, label: v }))
@@ -1387,9 +1450,18 @@ export function registerAntigravityExtension(
     handler: handleCommand,
   })
 
+  const noteSubagent = (ctx                                          )       => {
+    const id = ctx.sessionManager.getSessionId()
+    const header = (ctx.sessionManager                                                           ).getHeader?.()
+    if (header?.parentSession !== undefined && id.length > 0) {
+      subagentSessionIds.add(id)
+    }
+  }
+
   pi.on('session_start', (_event, ctx) => {
     activeSessionId = ctx.sessionManager.getSessionId()
     activeCwd = ctx.cwd
+    noteSubagent(ctx)
     syncFooterStatus(ctx)
     if (ctx.model?.provider === providerId && configState.config.warmup) {
       void runtime.refreshAccountEmails().catch(() => undefined)
@@ -1399,6 +1471,7 @@ export function registerAntigravityExtension(
   pi.on('session_tree', (_event, ctx) => {
     activeSessionId = ctx.sessionManager.getSessionId()
     activeCwd = ctx.cwd
+    noteSubagent(ctx)
     syncFooterStatus(ctx)
   })
 
@@ -1413,7 +1486,11 @@ export function registerAntigravityExtension(
     await runtime.dispose()
   })
 
-  return { refreshProvider, handleCommand }
+  return {
+    refreshProvider,
+    handleCommand,
+    isSubagentSession: (sessionId        ) => subagentSessionIds.has(sessionId),
+  }
 }
 
 

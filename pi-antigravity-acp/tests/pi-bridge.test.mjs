@@ -19,6 +19,7 @@ import {
   createPiStreamSimple,
   mapPiReasoningToEffort,
   MAX_STREAM_RETRIES,
+  parseCloakToggle,
   parseContextTokens,
   parseDegradeLevel,
   registerAntigravityExtension,
@@ -138,8 +139,18 @@ test('Pi reasoning level mapping, model projection, and parser utilities match P
   assert.equal(mapPiReasoningToEffort('low'), 'low')
   assert.equal(mapPiReasoningToEffort('medium'), 'medium')
   assert.equal(mapPiReasoningToEffort('high'), 'high')
-  assert.equal(mapPiReasoningToEffort('xhigh'), 'high')
-  assert.equal(mapPiReasoningToEffort('max'), 'high')
+  assert.equal(mapPiReasoningToEffort('xhigh'), 'xhigh')
+  assert.equal(mapPiReasoningToEffort('max'), 'max')
+
+  assert.equal(parseCloakToggle('on'), true)
+  assert.equal(parseCloakToggle('true'), true)
+  assert.equal(parseCloakToggle('1'), true)
+  assert.equal(parseCloakToggle('yes'), true)
+  assert.equal(parseCloakToggle('OFF'), false)
+  assert.equal(parseCloakToggle('false'), false)
+  assert.equal(parseCloakToggle('0'), false)
+  assert.equal(parseCloakToggle('no'), false)
+  assert.equal(parseCloakToggle('maybe'), undefined)
 
   assert.equal(parseDegradeLevel('off'), 'observe')
   assert.equal(parseDegradeLevel('warn'), 'observe')
@@ -155,27 +166,57 @@ test('Pi reasoning level mapping, model projection, and parser utilities match P
   assert.equal(parseContextTokens('-5'), undefined)
   assert.equal(parseContextTokens('2000000'), undefined)
 
-  const { runtime } = makeRuntime({ config: { modelDisplayNames: { 'gemini-4-argon': 'Argon Custom' } } })
+  const { runtime } = makeRuntime({ config: { modelDisplayNames: { 'gemini-4-hydrogen': 'Hydrogen Custom' } } })
   const models = buildPiModels(runtime)
-  assert.ok(models.length >= 8)
-  const argon = models.find(m => m.id === 'gemini-4-argon')
-  assert.equal(argon.type, 'chat')
-  assert.equal(argon.name, 'Argon Custom')
-  assert.equal(argon.api, ANTIGRAVITY_PI_API)
-  assert.equal(argon.baseUrl, ANTIGRAVITY_PI_BASE_URL)
-  assert.equal(argon.reasoning, true)
-  assert.deepEqual(argon.input, ['text', 'image'])
-  assert.deepEqual(argon.thinkingLevelMap, { off: null, minimal: null, low: 'low', medium: 'medium', high: 'high' })
-
+  assert.deepEqual(models.map(m => m.id), [
+    'gemini-4-hydrogen',
+    'gemini-4-neon',
+    'gemini-4-carbon',
+    'claude-opus-5-5',
+    'claude-sonnet-5-5',
+  ])
   const hydrogen = models.find(m => m.id === 'gemini-4-hydrogen')
-  assert.equal(hydrogen.name, 'Gemini 4 Hydrogen')
+  assert.equal(hydrogen.type, 'chat')
+  assert.equal(hydrogen.name, 'Hydrogen Custom')
+  assert.equal(hydrogen.api, ANTIGRAVITY_PI_API)
+  assert.equal(hydrogen.baseUrl, ANTIGRAVITY_PI_BASE_URL)
   assert.equal(hydrogen.reasoning, true)
-  const hydrogenXhigh = models.find(m => m.id === 'gemini-4-hydrogen-xhigh')
-  assert.equal(hydrogenXhigh.name, 'Gemini 4 Hydrogen (XHigh)')
-  assert.equal(hydrogenXhigh.reasoning, false)
-  assert.equal(hydrogenXhigh.thinkingLevelMap, undefined)
+  assert.deepEqual(hydrogen.input, ['text', 'image'])
+  assert.deepEqual(hydrogen.thinkingLevelMap, {
+    off: null,
+    minimal: null,
+    low: 'low',
+    medium: 'medium',
+    high: 'high',
+    xhigh: 'xhigh',
+  })
 
-  const gptOss = models.find(m => m.id === 'gpt-oss-120b-medium')
+  const carbon = models.find(m => m.id === 'gemini-4-carbon')
+  assert.equal(carbon.name, 'Gemini 4 Carbon')
+  assert.equal(carbon.reasoning, true)
+  assert.deepEqual(carbon.thinkingLevelMap, { off: null, minimal: null, low: 'low', medium: 'medium', high: 'high' })
+
+  const opus = models.find(m => m.id === 'claude-opus-5-5')
+  assert.equal(opus.name, 'Claude Opus 5.5')
+  assert.equal(opus.reasoning, true)
+  assert.deepEqual(opus.thinkingLevelMap, {
+    off: null,
+    minimal: null,
+    low: 'low',
+    medium: 'medium',
+    high: 'high',
+    max: 'max',
+  })
+
+  runtime.catalog.observe([{
+    id: 'model',
+    category: 'model',
+    options: [
+      { value: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' },
+      { value: 'gpt-oss-120b-medium', name: 'GPT-OSS 120B (Medium)' },
+    ],
+  }])
+  const gptOss = buildPiModels(runtime).find(m => m.id === 'gpt-oss-120b-medium')
   assert.equal(gptOss.reasoning, false)
   assert.equal(gptOss.thinkingLevelMap, undefined)
 })
@@ -205,7 +246,7 @@ test('convertPiContextToGenerateOptions handles TranscriptContext, tool deltas, 
     cwd: '/workspace/app',
   })
   assert.equal(opts1.system, 'You are a helpful Pi coding assistant.')
-  assert.equal(opts1.reasoningEffort, 'high')
+  assert.equal(opts1.reasoningEffort, 'xhigh')
   assert.equal(opts1.sessionId, 'pi-sess-1')
   assert.equal(opts1.cwd, '/workspace/app')
   assert.deepEqual(opts1.tools.map(t => t.name), ['read'])
@@ -392,7 +433,8 @@ test('end-to-end Pi adapter executes tool calls, images, and in-stream DEGRADED_
   const HEALTHY_TEXT = { cwmEstTokens: 385_000, inputTokens: 4_999, cachedReadTokens: 380_062, outputTokens: 420, thoughtTokens: 1_102, textOutTokens: 318, ttftSeconds: 13.4, streamSeconds: 6.2 }
 
   const { runtime, prompts } = makeRuntime({
-    config: { degradeAction: 'legacy' },
+    config: { degradeAction: 'legacy', engineMode: 'bridge' },
+    env: { FAKE_AGY_EXTRA_MODELS: 'gemini-4-hydrogen', FAKE_AGY_EFFORTS: 'low,medium,high,xhigh' },
     plan: [
       { gen: DEGRADED_NO_THOUGHT, text: 'Shallow answer must not reach Pi' },
       {
@@ -404,7 +446,7 @@ test('end-to-end Pi adapter executes tool calls, images, and in-stream DEGRADED_
       },
     ],
   })
-  const [argon] = buildPiModels(runtime).filter(m => m.id === 'gemini-4-argon')
+  const [hydrogen] = buildPiModels(runtime).filter(m => m.id === 'gemini-4-hydrogen')
   const streamSimple = createPiStreamSimple({
     runtime,
     getSessionId: () => 'pi-e2e-1',
@@ -422,7 +464,7 @@ test('end-to-end Pi adapter executes tool calls, images, and in-stream DEGRADED_
   }
 
   // Step 1: DEGRADED_ROUTE triggers automatic in-stream reroll -> returns toolUse from attempt 2 without leaking Shallow answer!
-  const step1 = await drainStream(streamSimple(argon, { messages: [sysMsg, userMsg] }))
+  const step1 = await drainStream(streamSimple(hydrogen, { messages: [sysMsg, userMsg] }))
   assert.equal(step1.result.stopReason, 'toolUse')
   assert.equal(step1.result.content.filter(c => c.type === 'text').length, 0)
   const tc = step1.result.content.find(c => c.type === 'toolCall')
@@ -440,7 +482,7 @@ test('end-to-end Pi adapter executes tool calls, images, and in-stream DEGRADED_
     isError: false,
     timestamp: 3,
   }
-  const step2 = await drainStream(streamSimple(argon, { messages: [sysMsg, userMsg, step1.result, toolResultMsg] }))
+  const step2 = await drainStream(streamSimple(hydrogen, { messages: [sysMsg, userMsg, step1.result, toolResultMsg] }))
   assert.equal(step2.result.stopReason, 'stop')
   assert.equal(step2.result.content.find(c => c.type === 'text').text, 'FINAL_PI_ANSWER')
 })
@@ -464,7 +506,7 @@ test('registerAntigravityExtension wires provider, /agy commands & TUI menus, fo
   }
 
   let refreshes = 0
-  const { handleCommand } = registerAntigravityExtension(pi, runtime, configState, {
+  const { handleCommand, isSubagentSession } = registerAntigravityExtension(pi, runtime, configState, {
     onRefreshProvider: () => { refreshes++ },
   })
 
@@ -473,6 +515,10 @@ test('registerAntigravityExtension wires provider, /agy commands & TUI menus, fo
   assert.ok(commands.has('agy'))
   const agyCmd = commands.get('agy')
   assert.ok(agyCmd.getArgumentCompletions('mode ').some(c => c.value === 'mode native'))
+  assert.ok(agyCmd.getArgumentCompletions('cloak ').some(c => c.value === 'cloak off'))
+  assert.ok(agyCmd.getArgumentCompletions('quota-source ').some(c => c.value === 'quota-source cloudcode'))
+  assert.ok(agyCmd.getArgumentCompletions('effort x').some(c => c.value === 'effort xhigh'))
+  assert.ok(agyCmd.getArgumentCompletions('effort m').some(c => c.value === 'effort max'))
   assert.ok(agyCmd.getArgumentCompletions('accounts i').some(c => c.value === 'accounts import-dsh'))
 
   const notices = []
@@ -483,7 +529,7 @@ test('registerAntigravityExtension wires provider, /agy commands & TUI menus, fo
   const makeCtx = (overrides = {}) => ({
     cwd: tmpRoot,
     hasUI: true,
-    model: { provider: 'antigravity', id: 'gemini-4-argon', name: 'Gemini 4 Argon' },
+    model: { provider: 'antigravity', id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' },
     sessionManager: { getSessionId: () => 'pi-ui-sess' },
     ui: {
       notify(msg, level) { notices.push({ msg, level }) },
@@ -495,21 +541,28 @@ test('registerAntigravityExtension wires provider, /agy commands & TUI menus, fo
     ...overrides,
   })
 
-  // Footer status lifecycle hooks
+  // Footer status lifecycle hooks & subagent detection
   await listeners.get('session_start')({}, makeCtx())
-  assert.match(statuses.at(-1).val, /agy: bridge · high/)
+  assert.match(statuses.at(-1).val, /agy: native · high/)
+  assert.equal(isSubagentSession('pi-ui-sess'), false)
+  await listeners.get('session_start')({}, makeCtx({
+    sessionManager: { getSessionId: () => 'pi-sub-sess', getHeader: () => ({ parentSession: 'pi-ui-sess' }) },
+  }))
+  assert.equal(isSubagentSession('pi-sub-sess'), true)
   await listeners.get('model_select')({}, makeCtx({ model: { provider: 'openai', id: 'gpt-5' } }))
   assert.equal(statuses.at(-1).val, undefined)
   await listeners.get('session_tree')({}, makeCtx())
   assert.ok(statuses.at(-1).val !== undefined)
 
   // /agy subcommands + disk persistence
-  await handleCommand('mode native', makeCtx())
-  await handleCommand('effort medium', makeCtx())
+  await handleCommand('mode bridge', makeCtx())
+  await handleCommand('cloak off', makeCtx())
+  await handleCommand('quota-source cloudcode', makeCtx())
+  await handleCommand('effort xhigh', makeCtx())
   await handleCommand('context 512k', makeCtx())
   await handleCommand('degrade strict', makeCtx())
   await handleCommand('status', makeCtx())
-  assert.match(notices.at(-1).msg, /Mode:\s+native/)
+  assert.match(notices.at(-1).msg, /Mode:\s+bridge\s+\|\s+Cloak:\s+off\s+\|\s+Quota:\s+cloudcode\s+\|\s+Default effort:\s+xhigh/)
   await handleCommand('quota', makeCtx())
   assert.match(notices.at(-1).msg, /Quota \[default\]/)
   await handleCommand('patch', makeCtx())
@@ -518,15 +571,25 @@ test('registerAntigravityExtension wires provider, /agy commands & TUI menus, fo
   assert.ok(refreshes >= 3)
 
   const saved = loadConfigFile(configPath).config
-  assert.equal(saved.engineMode, 'native')
-  assert.equal(saved.defaultEffort, 'medium')
+  assert.equal(saved.engineMode, 'bridge')
+  assert.equal(saved.promptCloak, false)
+  assert.equal(saved.quotaSource, 'cloudcode')
+  assert.equal(saved.defaultEffort, 'xhigh')
   assert.equal(saved.contextWindow, 524_288)
   assert.equal(saved.degradeAction, 'legacy')
 
-  // Interactive `/agy` root menu -> accounts -> add -> cancel login, proxy, enable/disable, remove
-  selectQueue.push('mode — Switch engine mode', 'bridge')
+  // Interactive `/agy` root menu -> cloak, quota-source, mode
+  selectQueue.push('cloak — Toggle bridge prompt cloaking (on / off)', 'on')
   await handleCommand('', makeCtx())
-  assert.equal(runtime.engineMode(), 'bridge')
+  assert.equal(runtime.promptCloak(), true)
+
+  selectQueue.push('quota-source — Switch quota source (cli / cloudcode)', 'cli')
+  await handleCommand('', makeCtx())
+  assert.equal(runtime.quotaSource(), 'cli')
+
+  selectQueue.push('mode — Switch engine mode (native / bridge)', 'native')
+  await handleCommand('', makeCtx())
+  assert.equal(runtime.engineMode(), 'native')
 
   await handleCommand('accounts add work Work', makeCtx({ hasUI: false }))
   assert.ok(runtime.accounts().some(a => a.id === 'work'))
@@ -561,7 +624,7 @@ test('registerAntigravityExtension wires provider, /agy commands & TUI menus, fo
 
   // refreshModels network & cached path
   const cachedModels = await providers.get('antigravity').refreshModels({ allowNetwork: false, signal: new AbortController().signal })
-  assert.ok(cachedModels.length >= 5 && cachedModels.some(m => m.id === 'gemini-4-argon'))
+  assert.ok(cachedModels.length >= 5 && cachedModels.some(m => m.id === 'claude-opus-5-5'))
 
   // Shutdown cleanup
   await listeners.get('session_shutdown')()

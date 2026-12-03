@@ -32,6 +32,10 @@ export const LOCKED_REPLAY_BUDGET_BYTES = 160_000
 const HISTORY_OPEN = '<pi_history>\n'
 const HISTORY_CLOSE = '\n</pi_history>\n\n'
 const OMISSION_NOTICE_RESERVE_BYTES = 128
+/** Maximum number of non-offloaded user images re-attached inline from kept history turns. */
+const MAX_REPLAY_HISTORY_IMAGES = 8
+/** Total base64 byte ceiling across re-attached history images (after at least the newest image fits). */
+const MAX_REPLAY_HISTORY_IMAGE_BYTES = 12 * 1024 * 1024
 
 const BACKGROUND_USER_SOURCES = new Set([
   'runtime-context',
@@ -182,14 +186,24 @@ export function sanitizeSystemPrompt(text        )         {
   return out
 }
 
+function collectLeadingInstructionRule(message                , sawAssistant         , rules          )          {
+  if (sawAssistant || message.role !== 'user' || messageSourceKind(message) !== 'agent-instructions') {
+    return false
+  }
+  const cleaned = stripSystemReminderEnvelope(textOf(message.content))
+  if (cleaned.length > 0) rules.push(cleaned)
+  return true
+}
+
 /**
  * Split leading system messages, the one-shot `system` field, and initial
  * `agent-instructions` (`AGENTS.md`) injected before the first assistant turn
  * into the elevated system prompt.
  * @param options - the model request.
+ * @param cloak - whether to rewrite known host sentences (`sanitizeSystemPrompt`).
  * @returns the combined system text and the remaining messages.
  */
-export function splitSystem(options                 )               {
+export function splitSystem(options                 , cloak = false)               {
   const parts           = []
   if (options.system !== undefined && options.system.length > 0) parts.push(options.system)
   let index = 0
@@ -204,17 +218,14 @@ export function splitSystem(options                 )               {
   for (let i = index; i < options.messages.length; i++) {
     const message = options.messages[i]                  
     if (message.role === 'assistant') sawAssistant = true
-    if (!sawAssistant && message.role === 'user' && messageSourceKind(message) === 'agent-instructions') {
-      const cleaned = stripSystemReminderEnvelope(textOf(message.content))
-      if (cleaned.length > 0) rules.push(cleaned)
-      continue
-    }
+    if (collectLeadingInstructionRule(message, sawAssistant, rules)) continue
     remaining.push(message)
   }
   if (rules.length > 0) {
     parts.push(`<user_rules>\n${rules.join('\n\n')}\n</user_rules>`)
   }
-  return { system: sanitizeSystemPrompt(parts.filter(Boolean).join('\n\n')), messages: remaining }
+  const joined = parts.filter(Boolean).join('\n\n')
+  return { system: cloak ? sanitizeSystemPrompt(joined) : joined, messages: remaining }
 }
 
 function parseWorkingDirectory(text        )                     {
@@ -391,11 +402,7 @@ export function prepareNativeRequest(options                 )                  
   for (const message of options.messages) {
     if (message.role === 'system') continue
     if (message.role === 'assistant') sawAssistant = true
-    if (!sawAssistant && message.role === 'user' && messageSourceKind(message) === 'agent-instructions') {
-      const cleaned = stripSystemReminderEnvelope(textOf(message.content))
-      if (cleaned.length > 0) rules.push(cleaned)
-      continue
-    }
+    if (collectLeadingInstructionRule(message, sawAssistant, rules)) continue
     if (message.role === 'user' && messageSourceKind(message) === 'runtime-context') {
       const { entry } = parseRuntimeContextMessage(message)
       if (entry.teamIdentity !== undefined && entry.teamIdentity.length > 0) {
@@ -458,9 +465,10 @@ export function renderFullToolContracts(tools                                   
  * The bridge instructions appended to the agent's system prompt.
  * @param system - the host system prompt.
  * @param toolContracts - optional full prose contracts for compacted MCP tools.
+ * @param cloak - whether to rewrite known host sentences and insert zero-width spaces into prose.
  * @returns the complete appended system text.
  */
-export function bridgeSystemPrompt(system        , toolContracts         )         {
+export function bridgeSystemPrompt(system        , toolContracts         , cloak = false)         {
   const preamble = [
     'You are the primary model of this coding session. The host owns the conversation, the tools, and their permissions.',
     `Every harness tool is available to you under the prefix \`${AGENT_TOOL_PREFIX}\`: a tool named \`X\` in the instructions below is the tool \`${AGENT_TOOL_PREFIX}X\`. If \`${AGENT_TOOL_PREFIX}X\` is absent from your direct tool declarations, invoke it via \`${AGENT_TOOL_PREFIX}${CALL_TOOL_NAME}\` with \`{"name":"X","arguments":{...}}\`. Use only these tools; pass arguments exactly as their schemas define.`,
@@ -472,21 +480,35 @@ export function bridgeSystemPrompt(system        , toolContracts         )      
   if (toolContracts !== undefined && toolContracts.length > 0) {
     parts.push(`<harness_tool_contracts>\nFull specifications for harness tools whose MCP schemas were compacted for eager loading:\n\n${toolContracts}\n</harness_tool_contracts>`)
   }
-  return cloakProse(sanitizeSystemPrompt(parts.join('\n\n')))
+  const joined = parts.join('\n\n')
+  return cloak ? cloakProse(sanitizeSystemPrompt(joined)) : joined
 }
 
 /**
  * Concise MCP extension instructions appended to the native Antigravity agent's
  * system prompt in `engineMode: 'native'`, leaving Antigravity's own `<identity>`
  * and built-in workspace tool instructions intact.
+ * @param rulesText - lifted workspace `AGENTS.md` / project context instructions (`<user_rules>`), if any.
+ * @param toolContracts - optional full specifications for compacted MCP tools.
+ * @param cwd - primary working directory of this session, when bound.
+ * @param cloak - whether to rewrite known host sentences and insert zero-width spaces into prose.
+ * @param userHome - real OS user home directory when the account runs under an isolated `$HOME`.
+ * @returns the appended system prompt text.
  */
-export function nativeBridgeSystemPrompt(rulesText        , toolContracts         , cwd         )         {
+export function nativeBridgeSystemPrompt(rulesText        , toolContracts         , cwd         , cloak = false, userHome         )         {
   const workspaceLine = cwd !== undefined && cwd.trim().length > 0
     ? `Built-in tools (\`read_file\`, \`edit_file\`, \`write_file\`, \`run_command\`) operate directly in this session's primary workspace directory (\`${cwd.trim()}\`); if multiple workspaces are listed, treat \`${cwd.trim()}\` as the active workspace for relative paths, file inspection, editing, and shell execution.`
     : 'Built-in tools (`read_file`, `edit_file`, `write_file`, `run_command`) operate directly in the current workspace directory; use them for file inspection, editing, and shell execution.'
+  const homeTrimmed = userHome?.trim()
+  const homeLine = homeTrimmed !== undefined && homeTrimmed.length > 0
+    ? `Shell environment: \`$HOME\` and \`~\` in \`run_command\` point to an isolated account cache directory; for the user's real home directory (e.g. \`.pi\`, \`.ssh\`, user configs, or scripts expecting the real home), use \`${homeTrimmed}\` directly or prefix commands with \`HOME=${homeTrimmed}\`.`
+    : undefined
   const preamble = [
     workspaceLine,
+    ...(homeLine !== undefined ? [homeLine] : []),
+    'Tool execution efficiency: read files with `read_file` (`StartLine`/`EndLine` on large files) rather than `run_command` (`cat`/`head`/`sed`/inline scripts); keep each read-only `run_command` as one simple command (or a single pipe like `cmd | head`) and issue independent commands in parallel instead of chaining `;`, `&&`, `||`, or heredocs; set `WaitMsBeforeAsync: 10000` for commands expected to finish within a few seconds to avoid background `manage_task` polling; on network or remote-mounted paths, prefer one targeted search or remote execution call over repeated local directory scans.',
     `Additional tools mounted on the \`${MCP_SERVER_NAME}\` MCP server (\`${AGENT_TOOL_PREFIX}<name>\`, or \`${AGENT_TOOL_PREFIX}${CALL_TOOL_NAME}\` with \`{"name":"<name>","arguments":{...}}\` when absent from direct declarations) provide custom, extension, and external MCP tools.`,
+    `MCP agent-waiting tools (such as \`${AGENT_TOOL_PREFIX}wait_agent\`) wait only for Pi subagents spawned via \`${AGENT_TOOL_PREFIX}subagent\`; do not call them to wait for built-in \`run_command\` background tasks—rely on task completion notifications or \`manage_task\` instead.`,
     'When the first user message contains a `<pi_history>` block, continue from the newest input after it without repeating completed actions.',
   ].join('\n')
   const parts = [preamble]
@@ -496,15 +518,17 @@ export function nativeBridgeSystemPrompt(rulesText        , toolContracts       
   if (toolContracts !== undefined && toolContracts.trim().length > 0) {
     parts.push(`<mcp_tool_contracts>\nFull specifications for MCP extension tools whose schemas were compacted for eager loading:\n\n${toolContracts.trim()}\n</mcp_tool_contracts>`)
   }
-  return cloakProse(sanitizeSystemPrompt(parts.join('\n\n')))
+  const joined = parts.join('\n\n')
+  return cloak ? cloakProse(sanitizeSystemPrompt(joined)) : joined
 }
 
 /**
  * Render a list of messages as transcript text.
  * @param messages - earlier conversation messages.
+ * @param cloak - whether to rewrite and cloak `<system_update>` blocks.
  * @returns transcript lines.
  */
-export function renderTranscript(messages                           )         {
+export function renderTranscript(messages                           , cloak = false)         {
   const lines           = []
   for (const message of messages) {
     switch (message.role) {
@@ -529,9 +553,11 @@ export function renderTranscript(messages                           )         {
         if (text.length > 0) lines.push(`<harness_notice>\n${text}\n</harness_notice>`)
         break
       }
-      case 'system':
-        lines.push(`<system_update>\n${cloakProse(sanitizeSystemPrompt(renderBlocks(message.content)))}\n</system_update>`)
+      case 'system': {
+        const body = renderBlocks(message.content)
+        lines.push(`<system_update>\n${cloak ? cloakProse(sanitizeSystemPrompt(body)) : body}\n</system_update>`)
         break
+      }
       default:
         break
     }
@@ -590,41 +616,90 @@ export async function promptBlocks(content                         , resolveImag
 
 /**
  * Build the prompt that (re)creates a session: earlier history as transcript,
- * then the trailing input messages as live content.
+ * inline user images preserved from kept history turns, then the trailing
+ * input messages as live content.
  */
 export async function replayPrompt(
   history                           ,
   input                           ,
   resolveImage               ,
   maxHistoryBytes         ,
+  cloak = false,
 )                            {
   const inputBlocks                   = input.length > 0
-    ? await inputPrompt(input, resolveImage)
+    ? await inputPrompt(input, resolveImage, { cloak })
     : [{ type: 'text', text: EMPTY_INPUT_CONTINUATION }]
   const blocks                   = []
   if (history.length > 0) {
     const maxBytes = maxHistoryBytes ?? UNLOCKED_REPLAY_BUDGET_BYTES
     const inputBytes = inputBlocks.reduce((total, block) => total + (block.type === 'text' ? utf8Bytes(block.text) : 0), 0)
     const overhead = utf8Bytes(HISTORY_OPEN) + utf8Bytes(HISTORY_CLOSE) + OMISSION_NOTICE_RESERVE_BYTES
-    const text = historyTranscript(history, Math.max(0, maxBytes - inputBytes - overhead))
+    const { text, kept } = historyTranscript(history, Math.max(0, maxBytes - inputBytes - overhead), cloak)
     if (text.length > 0) blocks.push({ type: 'text', text })
+    if (kept.length > 0) {
+      const historyImages = await resolveHistoryImages(kept, input, resolveImage)
+      if (historyImages.length > 0) {
+        for (const img of historyImages) {
+          blocks.push({ type: 'text', text: `[History image ${img.attachmentId}]\n` })
+          blocks.push({ type: 'image', data: img.data, mimeType: img.mimeType })
+        }
+        blocks.push({ type: 'text', text: '\n' })
+      }
+    }
   }
   blocks.push(...inputBlocks)
   return blocks
 }
 
-function historyTranscript(history                           , budget        )         {
+async function resolveHistoryImages(
+  kept                           ,
+  input                           ,
+  resolveImage               ,
+)                                                                           {
+  const seenIds = new Set        ()
+  for (const message of input) {
+    if (message.role !== 'user') continue
+    for (const block of message.content) {
+      if (block.type === 'image' && block.offloaded !== true) {
+        seenIds.add(block.attachment.attachmentId)
+      }
+    }
+  }
+  const attached                                                                  = []
+  let totalBytes = 0
+  outer: for (let i = kept.length - 1; i >= 0; i--) {
+    const message = kept[i]                  
+    if (message.role !== 'user') continue
+    for (let j = message.content.length - 1; j >= 0; j--) {
+      const block = message.content[j]                
+      if (block.type !== 'image' || block.offloaded === true) continue
+      const attachmentId = block.attachment.attachmentId
+      if (seenIds.has(attachmentId)) continue
+      seenIds.add(attachmentId)
+      const resolved = await resolveImage(block)
+      if (resolved === undefined) continue
+      const bytes = utf8Bytes(resolved.data)
+      if (attached.length > 0 && totalBytes + bytes > MAX_REPLAY_HISTORY_IMAGE_BYTES) continue
+      attached.push({ attachmentId, data: resolved.data, mimeType: resolved.mimeType })
+      totalBytes += bytes
+      if (attached.length >= MAX_REPLAY_HISTORY_IMAGES) break outer
+    }
+  }
+  return attached.reverse()
+}
+
+function historyTranscript(history                           , budget        , cloak = false)                                                    {
   const parts           = []
   let used = 0
   let dropped = 0
   for (let index = history.length - 1; index >= 0; index--) {
     const message = history[index]                  
-    const rendered = renderTranscript([message])
+    const rendered = renderTranscript([message], cloak)
     const separator = parts.length === 0 ? 0 : 2
     const bytes = utf8Bytes(rendered)
     if (used + separator + bytes > budget) {
       if (parts.length === 0 && message.role === 'tool' && budget > 1024) {
-        const truncated = truncatedToolTranscript(message, budget)
+        const truncated = truncatedToolTranscript(message, budget, cloak)
         if (truncated !== undefined) {
           parts.unshift(truncated)
           dropped = index
@@ -639,17 +714,18 @@ function historyTranscript(history                           , budget        )  
     parts.unshift(rendered)
     used += separator + bytes
   }
+  const kept = parts.length === 0 ? [] : history.slice(dropped)
   if (dropped > 0) parts.unshift(`[Earlier ${dropped} history messages omitted to fit the context replay budget]`)
-  if (parts.length === 0) return ''
-  return `${HISTORY_OPEN}${parts.join('\n\n')}${HISTORY_CLOSE}`
+  const text = parts.length === 0 ? '' : `${HISTORY_OPEN}${parts.join('\n\n')}${HISTORY_CLOSE}`
+  return { text, kept }
 }
 
-function truncatedToolTranscript(message                                           , budget        )                     {
+function truncatedToolTranscript(message                                           , budget        , cloak = false)                     {
   const marker = '\n[tool result truncated to fit the context replay budget]'
   let limit = budget - utf8Bytes(marker)
   for (let attempt = 0; attempt < 8 && limit > 0; attempt++) {
     const content                 = [{ type: 'text', text: `${headWithinBytes(renderBlocks(message.content), limit)}${marker}` }]
-    const rendered = renderTranscript([{ ...message, content }])
+    const rendered = renderTranscript([{ ...message, content }], cloak)
     const bytes = utf8Bytes(rendered)
     if (bytes <= budget) return rendered
     limit -= bytes - budget
@@ -687,7 +763,7 @@ function isBackgroundInputMessage(message                )          {
 export async function inputPrompt(
   input                           ,
   resolveImage               ,
-  options                                    ,
+  options                                                     ,
 )                            {
   const filtered = options?.omitPureToolUpdates === true
     ? input.filter(m => !isPureToolUpdateDeveloperMessage(m))
@@ -705,7 +781,7 @@ export async function inputPrompt(
     if (message.role === 'user') {
       group = await promptBlocks(message.content, resolveImage)
     } else {
-      const text = renderTranscript([message])
+      const text = renderTranscript([message], options?.cloak === true)
       group = text.length > 0 ? [{ type: 'text', text }] : []
     }
     if (group.length === 0) continue

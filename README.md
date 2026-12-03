@@ -2,11 +2,11 @@
 
 面向 [Pi Coding Agent](https://pi.dev)（`@earendil-works/pi-coding-agent >= 1.7.0`）的扩展组合包，各扩展位于独立子目录，支持一键整包安装、按扩展启用或本地子目录独立安装。
 
-> **English Overview:** Extension and provider bundle for [Pi Coding Agent](https://pi.dev) (`pi-coding-agent >= 1.7.0`), with each extension organized in its own standalone package directory. Includes [`pi-antigravity-acp`](./pi-antigravity-acp) (8 models over local `agy acp`, `bridge`/`native` modes, multi-account isolation, Cloud Code quota, and in-stream anti-degrade retry), [`pi-mistral-pool`](./pi-mistral-pool) (9 default models with `vibe-acp` `$300` / Direct HTTP `$30` dual-route switching, priority/weight key pool, and 20-image offload), and [`agy-context-unlock`](./agy-context-unlock) (optional ~1M context unlock scripts for local `agy`).
+> **English Overview:** Extension and provider bundle for [Pi Coding Agent](https://pi.dev) (`pi-coding-agent >= 1.7.0`), with each extension organized in its own standalone package directory. Includes [`pi-antigravity-acp`](./pi-antigravity-acp) (`0.6.0`; 5 fallback models with 5-level `low`–`max` reasoning over local `agy acp`, default `native` engine and `cli` `/usage` quota, `bridge` `promptCloak`, multi-account isolation, and in-stream anti-degrade retry), [`pi-mistral-pool`](./pi-mistral-pool) (`0.6.1`; 9 default models with `vibe-acp` `$300` / Direct HTTP `$30` dual-route switching, priority/weight key pool, and 20-image offload), and [`agy-context-unlock`](./agy-context-unlock) (optional ~1M context unlock scripts for local `agy 1.5.0–1.5.21` with `AutoCompactOverride` and `AGY_PATCHER`/`AGY_CLI_BIN` overrides).
 
 ## 使用前风险提示（Antigravity）
 
-Google 会使用提示词特征进行检测，[`pi-antigravity-acp`](./pi-antigravity-acp) 已在系统提示与工具描述处理上做了针对性缓解，但**上游封号与账号验证（`VALIDATION_REQUIRED`）已经出现**。
+Google 会使用提示词特征进行检测，[`pi-antigravity-acp`](./pi-antigravity-acp) 在 `bridge` 模式下默认开启 `promptCloak` 做针对性缓解（`native` 模式直传原生工具与字面系统提示），但**上游封号与账号验证（`VALIDATION_REQUIRED`）已经出现**。
 
 请谨慎使用：目前付费套餐封号情况相对较少，活动、赠送类账号封号较为集中。接入账号前请确认该账号可以承受封禁风险；更多细节见 [`pi-antigravity-acp`](./pi-antigravity-acp)。
 
@@ -14,9 +14,9 @@ Google 会使用提示词特征进行检测，[`pi-antigravity-acp`](./pi-antigr
 
 | 目录 | 版本 | 核心能力 |
 |---|---|---|
-| [`pi-antigravity-acp`](./pi-antigravity-acp) | `0.5.0` | 通过本机官方 `agy acp` 接入 Antigravity（内置 8 款模型：`gemini-4-carbon`、`gemini-4-argon`、`gemini-4-hydrogen`、`gemini-4-hydrogen-xhigh`、`gemini-3.8-flash`、`claude-opus-5-5`、`claude-sonnet-5-5`、`gpt-oss-120b-medium`）。凭据保留在官方进程与系统钥匙串中；支持 `bridge`（回环 MCP 工具桥 + 85s 长工具中继）与 `native`（原生工作区内置工具）双引擎、多账号 `$HOME`/钥匙串隔离、逐步精确用量、额度诊断、128K 截断自动重答保护及 `/agy` 交互面板。 |
-| [`pi-mistral-pool`](./pi-mistral-pool) | `0.6.0` | Mistral Vibe 一级供应商与多 Key 池扩展（内置 9 款主流模型及前缀自动补全与 `/v1/models` 发现）。支持官方 `vibe-acp`（`$300` Vibe 池）与直连 OpenAI Responses HTTP 代理（`127.0.0.1:28402/v1`，`$30` Studio 池）一键切换、Priority/Weight 优先级与权重调度、会话粘滞、20 图请求预算与 `400 / 3051` 自动卸载，以及 `/mistral` 交互面板。 |
-| [`agy-context-unlock`](./agy-context-unlock) | — | 可选的本机上下文解锁脚本，将官方 `agy` / 桌面端默认 256K 上下文解锁至约 1M（983,040）并解除单步 64K（192KB）截断上限。需手动运行或配合 `autoPatch`（`~/.pi/agent/antigravity-acp/tools/agy-patch.py` 或 `~/.gemini/antigravity/tools/agy-patch.py`）使用，不随 Pi 自动执行。 |
+| [`pi-antigravity-acp`](./pi-antigravity-acp) | `0.6.0` | 通过本机官方 `agy acp` 接入 Antigravity（内置 5 款兜底模型：`gemini-4-hydrogen`、`gemini-4-neon`、`gemini-4-carbon`、`claude-opus-5-5`、`claude-sonnet-5-5`，支持 `low`/`medium`/`high`/`xhigh`/`max` 五档推理与 `cli`/`cloudcode` 双额度源）。凭据保留在官方进程与系统钥匙串中；默认 `native`（原生工作区内置工具）与可选 `bridge`（回环 MCP 工具桥 + `promptCloak` + 85s 长工具中继）双引擎、多账号 `$HOME`/钥匙串隔离、逐步精确用量、128K 截断与退化自动重答保护、孤儿进程清理及 `/agy` 交互面板。 |
+| [`pi-mistral-pool`](./pi-mistral-pool) | `0.6.1` | Mistral Vibe 一级供应商与多 Key 池扩展（内置 9 款主流模型及前缀自动补全与 `/v1/models` 发现）。支持官方 `vibe-acp`（`$300` Vibe 池）与直连 OpenAI Responses HTTP 代理（`127.0.0.1:28402/v1`，`$30` Studio 池）一键切换、Priority/Weight 优先级与权重调度、会话粘滞、20 图请求预算与 `400 / 3051` 自动卸载，以及 `/mistral` 交互面板。 |
+| [`agy-context-unlock`](./agy-context-unlock) | — | 可选的本机上下文解锁脚本，支持官方 `agy 1.5.0–1.5.21`（含桌面端），将默认 256K 上下文解锁至约 1M（983,040）、支持 1-hop `AutoCompactOverride` 并解除单步 64K（192KB）截断上限，同时支持 `AGY_PATCHER` / `AGY_CLI_BIN` 环境变量覆盖。需手动运行或配合 `autoPatch`（`~/.pi/agent/antigravity-acp/tools/agy-patch.py` 或 `~/.gemini/antigravity/tools/agy-patch.py`）使用，不随 Pi 自动执行。 |
 
 ## 安装
 
@@ -28,7 +28,7 @@ Google 会使用提示词特征进行检测，[`pi-antigravity-acp`](./pi-antigr
 pi install git:github.com/lili-luo/pi-extension-bundle
 ```
 
-安装完成后可通过 `pi --list-models` 验证 `antigravity/*`（8 款）与 `mistral-vibe/*`（9 款）共 17 款模型已就绪。
+安装完成后可通过 `pi --list-models` 验证 `antigravity/*`（默认 5 款，连接后同步账号可见目录）与 `mistral-vibe/*`（9 款）共 14 款默认模型已就绪。
 
 ### 方式二：从组合包中仅启用单个扩展
 
@@ -79,7 +79,7 @@ pi -e ./pi-mistral-pool
 
 ## 常用交互命令
 
-- **Antigravity（`/agy`）**：运行 `/agy` 打开交互菜单，或直接使用子命令：`/agy status`、`/agy quota`、`/agy mode [bridge|native]`、`/agy effort [low|medium|high]`、`/agy context [0|256k|512k|1m]`、`/agy degrade [off|truncation|strict]`、`/agy accounts [list|add|login|enable|disable|remove|priority|proxy|import-dsh]`、`/agy refresh`、`/agy patch`。
+- **Antigravity（`/agy`）**：运行 `/agy` 打开交互菜单，或直接使用子命令：`/agy status`、`/agy quota`、`/agy quota-source [cli|cloudcode]`、`/agy mode [native|bridge]`、`/agy cloak [on|off]`、`/agy effort [low|medium|high|xhigh|max]`、`/agy context [0|256k|512k|1m]`、`/agy degrade [off|truncation|strict]`、`/agy accounts [list|add|login|enable|disable|remove|priority|proxy|import-dsh]`、`/agy refresh`、`/agy patch`。
 - **Mistral Vibe（`/mistral`）**：运行 `/mistral` 打开交互菜单，或直接使用子命令：`/mistral status`、`/mistral mode [acp|direct]`、`/mistral keys [list|add|enable|disable|remove|schedule|probe]`、`/mistral models [list|add|remove|reset|discover]`、`/mistral import-dsh`。
 
 > 迁移提示：从 DSH 插件迁移的用户可通过 `/agy accounts import-dsh` 或 `/mistral import-dsh` 显式导入原 `~/.dsh` 配置；插件不会自动读取 `~/.dsh` 目录。

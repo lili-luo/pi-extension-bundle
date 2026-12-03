@@ -55,24 +55,24 @@ test('modelDisplayNames project aliases onto Pi models without changing canonica
   let changedCount = 0
   const runtime = makeRuntime({
     displayName: ' My Google ',
-    modelDisplayNames: { 'gemini-4-argon': ' My Reasoner ', 'offline-model': 'Saved Alias' },
+    modelDisplayNames: { 'gemini-4-hydrogen': ' My Reasoner ', 'offline-model': 'Saved Alias' },
   })
   assert.equal(runtime.displayName(), 'My Google')
   const before = buildPiModels(runtime)
-  const argonBefore = before.find(m => m.id === 'gemini-4-argon')
-  assert.equal(argonBefore.name, 'My Reasoner')
-  assert.equal(argonBefore.id, 'gemini-4-argon')
+  const hydrogenBefore = before.find(m => m.id === 'gemini-4-hydrogen')
+  assert.equal(hydrogenBefore.name, 'My Reasoner')
+  assert.equal(hydrogenBefore.id, 'gemini-4-hydrogen')
   assert.equal(before.find(m => m.id === 'offline-model'), undefined, 'unoffered alias stays hidden until advertised')
 
   const status = runtime.configure({
     displayName: '  ',
-    modelDisplayNames: { 'gemini-4-argon': '', 'claude-opus-5-5': '  Opus Alias  ' },
+    modelDisplayNames: { 'gemini-4-hydrogen': '', 'claude-opus-5-5': '  Opus Alias  ' },
   })
   changedCount++
   assert.ok(changedCount === 1)
   assert.equal(status.displayName, 'Antigravity')
   assert.deepEqual(status.modelDisplayNames, { 'claude-opus-5-5': 'Opus Alias' })
-  assert.equal(status.models.find(m => m.id === 'gemini-4-argon').name, 'Gemini 4 Argon')
+  assert.equal(status.models.find(m => m.id === 'gemini-4-hydrogen').name, 'Gemini 4 Hydrogen')
   assert.equal(buildPiModels(runtime).find(m => m.id === 'claude-opus-5-5').name, 'Opus Alias')
 })
 

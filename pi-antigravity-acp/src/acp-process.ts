@@ -135,6 +135,7 @@ export class AcpProcess {
   private readonly options: AcpProcessOptions
   private readonly listeners = new Map<string, AcpSessionListener>()
   private child: AcpChild | undefined
+  private childExit: Promise<void> = Promise.resolve()
   private peer: JsonRpcPeer | undefined
   private exitError: Error | undefined
   initializeResult: Record<string, unknown> | undefined
@@ -150,6 +151,11 @@ export class AcpProcess {
     return this.peer !== undefined && !this.peer.isClosed && this.exitError === undefined
   }
 
+  /** Resolves when the underlying OS child process exits. */
+  get exited(): Promise<void> {
+    return this.childExit
+  }
+
   /** Observe process exit or link closure. */
   onExit(listener: (error: Error) => void): () => void {
     this.exitListeners.add(listener)
@@ -160,6 +166,7 @@ export class AcpProcess {
   async start(timeoutMs: number): Promise<void> {
     const child = this.options.spawn(this.options.argv, this.options.cwd, this.options.env)
     this.child = child
+    this.childExit = child.exited.then(() => undefined, () => undefined)
     const peer = new JsonRpcPeer(child.stdout, child.stdin, {
       onRequest: (method, params) => this.onRequest(method, params),
       onNotification: (method, params) => this.onNotification(method, params),
@@ -180,10 +187,25 @@ export class AcpProcess {
     }, { timeoutMs })
   }
 
-  /** Terminate the process. */
-  stop(): void {
-    this.fail(new Error('ACP process stopped'))
+  /**
+   * Terminate the process and resolve once the child exits (bounded by `graceMs`).
+   * @param graceMs - maximum wait for child exit confirmation.
+   * @returns resolves once child exit is observed or `graceMs` elapses.
+   */
+  stop(graceMs = 6_000): Promise<void> {
+    const reason = new Error('ACP process stopped')
+    this.peer?.close(reason)
+    this.fail(reason)
     this.child?.terminate()
+    if (this.child === undefined) return Promise.resolve()
+    return new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, graceMs)
+      timer.unref?.()
+      void this.childExit.finally(() => {
+        clearTimeout(timer)
+        resolve()
+      })
+    })
   }
 
   /** Create one ACP session. */
