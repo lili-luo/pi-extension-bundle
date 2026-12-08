@@ -54,6 +54,62 @@ export interface AccountProfile {
   weight?: number
 }
 
+export const CUSTOM_FUSION_PREFIX = 'custom-fusion-'
+export const DEFAULT_MAX_SIDEKICK_STEPS = 12
+export const MAX_FUSION_PRESETS = 32
+export const MAX_SIDEKICK_PROMPT_CHARS = 1000
+const CUSTOM_FUSION_RE = /^custom-fusion-[a-z0-9][a-z0-9._-]{0,63}$/
+
+/** One custom Lead + Sidekick Fusion pairing (active in proxy mode). */
+export interface FusionPreset {
+  /** Custom model id (`custom-fusion-<slug>`); empty asks the runtime to assign one. */
+  id: string
+  /** Display name shown in the model picker and status reports. */
+  name: string
+  /** Lead model id (route id or catalog value). */
+  leadModel: string
+  /** Optional Lead reasoning effort override (`''` follows request effort). */
+  leadEffort?: string
+  /** Sidekick executor model id. */
+  sidekickModel: string
+  /** Optional Sidekick reasoning effort override (`''` uses model default). */
+  sidekickEffort?: string
+  /** Maximum Sidekick tool steps per delegation (`1..30`). */
+  maxSidekickSteps?: number
+  /** Optional extra instruction appended to the Sidekick system prompt. */
+  sidekickPrompt?: string
+  /** Disabled presets remain saved without entering the model picker. */
+  enabled: boolean
+}
+
+/** Whether `id` is a valid custom proxy-Fusion identifier (`custom-fusion-...`). */
+export function isCustomFusionId(id: string): boolean {
+  return CUSTOM_FUSION_RE.test(id)
+}
+
+/**
+ * Derive a unique valid `custom-fusion-<slug>` id from a name or model pair.
+ * @param raw - seed label.
+ * @param existingIds - ids already taken in the configuration.
+ * @returns a unique id matching {@link isCustomFusionId}.
+ */
+export function slugifyFusionPresetId(raw: string, existingIds: ReadonlySet<string>): string {
+  const baseSlug = raw
+    .toLowerCase()
+    .replace(/^custom-fusion-/, '')
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^[^a-z0-9]+|[-._]+$/g, '')
+    .slice(0, 40) || 'preset'
+  const candidate = `${CUSTOM_FUSION_PREFIX}${baseSlug}`
+  if (!existingIds.has(candidate) && isCustomFusionId(candidate)) return candidate
+  for (let i = 2; i < 1000; i += 1) {
+    const suffix = `-${String(i)}`
+    const numbered = `${CUSTOM_FUSION_PREFIX}${baseSlug.slice(0, Math.max(1, 50 - suffix.length))}${suffix}`
+    if (!existingIds.has(numbered) && isCustomFusionId(numbered)) return numbered
+  }
+  return `${CUSTOM_FUSION_PREFIX}${Date.now().toString(36)}`
+}
+
 /** Validated extension configuration. */
 export interface Config {
   /** Provider route id registered in Pi. */
@@ -82,6 +138,8 @@ export interface Config {
   contextWindow: number
   /** Models offered in the picker; empty offers every discovered model. */
   visibleModels: string[]
+  /** User-defined Lead + Sidekick Fusion presets (proxy mode). */
+  fusionPresets: FusionPreset[]
   /** Whether plan quota is read from the Devin seat-management endpoint. */
   quotaEnabled: boolean
   /** Quota cache TTL in milliseconds. */
@@ -200,6 +258,29 @@ function parseAccountEntry(raw: unknown): AccountProfile | undefined {
   return profile
 }
 
+function parseFusionPresetEntry(raw: unknown): FusionPreset | undefined {
+  if (!isRecord(raw)) return undefined
+  const leadModel = typeof raw.leadModel === 'string' ? raw.leadModel.trim() : ''
+  const sidekickModel = typeof raw.sidekickModel === 'string' ? raw.sidekickModel.trim() : ''
+  if (leadModel.length === 0 || sidekickModel.length === 0) return undefined
+  const rawId = typeof raw.id === 'string' ? raw.id.trim() : ''
+  const leadEffort = typeof raw.leadEffort === 'string' && raw.leadEffort.trim().length > 0 ? raw.leadEffort.trim() : undefined
+  const sidekickEffort = typeof raw.sidekickEffort === 'string' && raw.sidekickEffort.trim().length > 0 ? raw.sidekickEffort.trim() : undefined
+  const rawPrompt = typeof raw.sidekickPrompt === 'string' ? raw.sidekickPrompt.trim() : ''
+  const sidekickPrompt = rawPrompt.length > MAX_SIDEKICK_PROMPT_CHARS ? rawPrompt.slice(0, MAX_SIDEKICK_PROMPT_CHARS) : rawPrompt
+  return {
+    id: isCustomFusionId(rawId) ? rawId : '',
+    name: typeof raw.name === 'string' ? raw.name.trim().slice(0, 80) : '',
+    leadModel,
+    ...leadEffort !== undefined ? { leadEffort } : {},
+    sidekickModel,
+    ...sidekickEffort !== undefined ? { sidekickEffort } : {},
+    maxSidekickSteps: intInRange(raw.maxSidekickSteps, 1, 30, DEFAULT_MAX_SIDEKICK_STEPS),
+    ...sidekickPrompt.length > 0 ? { sidekickPrompt } : {},
+    enabled: booleanValue(raw.enabled, true),
+  }
+}
+
 /**
  * Default configuration baseline when no persisted file exists.
  * @returns validated baseline configuration.
@@ -219,6 +300,7 @@ export function defaultConfig(): Config {
     permissionPolicy: 'auto-allow',
     contextWindow: 0,
     visibleModels: [],
+    fusionPresets: [],
     quotaEnabled: true,
     quotaRefreshMs: 120_000,
     maxLiveSessions: 8,
@@ -243,6 +325,9 @@ export function validateConfig(raw: unknown): Config {
   const rawAccounts = Array.isArray(rec.accounts)
     ? rec.accounts.map(parseAccountEntry).filter((entry): entry is AccountProfile => entry !== undefined)
     : base.accounts
+  const rawFusionPresets = Array.isArray(rec.fusionPresets)
+    ? rec.fusionPresets.slice(0, MAX_FUSION_PRESETS).map(parseFusionPresetEntry).filter((entry): entry is FusionPreset => entry !== undefined)
+    : base.fusionPresets
 
   const rawEngine = rec.engineMode
   const engineMode: EngineMode = rawEngine === 'bridge'
@@ -263,6 +348,7 @@ export function validateConfig(raw: unknown): Config {
     permissionPolicy: asPermissionPolicy(rec.permissionPolicy) ?? base.permissionPolicy,
     contextWindow: intInRange(rec.contextWindow, 0, 2_097_152, base.contextWindow),
     visibleModels: stringArray(rec.visibleModels),
+    fusionPresets: rawFusionPresets,
     quotaEnabled: booleanValue(rec.quotaEnabled, base.quotaEnabled),
     quotaRefreshMs: intInRange(rec.quotaRefreshMs, 5_000, 86_400_000, base.quotaRefreshMs),
     maxLiveSessions: intInRange(rec.maxLiveSessions, 1, 64, base.maxLiveSessions),

@@ -4,6 +4,8 @@
  * @module pi-devin-acp/llm-types
  */
 
+import { randomUUID } from 'node:crypto'
+
 /** Branded identifier of one tool call issued by the model. */
 export type ToolCallId = string & { readonly __brand: 'ToolCallId' }
 
@@ -70,6 +72,9 @@ export type ContentBlock =
   | { type: 'tool-addition'; toolName: string }
   | { type: 'tool-removal'; toolName: string }
 
+/** Tool-call block produced inside an assistant turn. */
+export type ToolCallBlock = Extract<ContentBlock, { type: 'tool-call' }>
+
 /** Message provenance metadata used to identify the provider's own turns. */
 export interface MessageSource {
   kind?: string
@@ -88,6 +93,38 @@ export type RequestMessage =
   | { id?: string; role: 'assistant'; content: ContentBlock[]; source?: MessageSource }
   | { id?: string; role: 'tool'; toolCallId: string; content: ContentBlock[]; isError?: boolean; source?: MessageSource }
   | { id?: string; role: 'developer'; content: ContentBlock[]; source?: MessageSource }
+
+/** Create one identified user-role message. */
+export function createUserMessage(input: { content: readonly ContentBlock[]; source?: MessageSource }): RequestMessage {
+  return {
+    id: randomUUID(),
+    role: 'user',
+    content: [...input.content],
+    ...(input.source !== undefined ? { source: input.source } : {}),
+  }
+}
+
+/** Create one identified assistant-role message. */
+export function createAssistantMessage(input: { content: readonly ContentBlock[]; source?: MessageSource }): RequestMessage {
+  return {
+    id: randomUUID(),
+    role: 'assistant',
+    content: [...input.content],
+    ...(input.source !== undefined ? { source: input.source } : {}),
+  }
+}
+
+/** Create one identified tool-result message answering `callId`. */
+export function createToolResultMessage(input: { callId: string; content: readonly ContentBlock[]; isError: boolean }): RequestMessage {
+  return {
+    id: randomUUID(),
+    role: 'tool',
+    toolCallId: input.callId,
+    content: [...input.content],
+    isError: input.isError,
+    source: { kind: 'tool', callId: input.callId },
+  }
+}
 
 /** Tool schema passed to the proxy chat encoder. */
 export interface ToolSchema {

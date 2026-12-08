@@ -549,6 +549,58 @@ test('proxy turn updates footer countdown and /devin status cache line', async (
     }, 1_700_000_001_000)
     assert.match(reportExpired, /Prompt cache: expired \(default\)/)
 
+    // /devin fusion add, list, disable, enable, remove & status breakdown
+    const { loadConfigFile } = await import('../lib/config.js')
+    await bridge.handleCommand('fusion add claude-opus-5-5 swe-2-1 "Opus + SWE" --lead-effort=high --max-steps=8 --prompt="Verify edits"', makeUiCtx())
+    assert.match(notices.at(-1).msg, /Added Proxy Fusion preset "custom-fusion-opus-swe"/)
+    assert.ok(runtime.fusionPresetsList().some(p => p.id === 'custom-fusion-opus-swe'))
+    assert.equal(loadConfigFile(configPath).config.fusionPresets[0].maxSidekickSteps, 8)
+    assert.equal(loadConfigFile(configPath).config.fusionPresets[0].sidekickPrompt, 'Verify edits')
+    assert.ok(providers.get('devin').models.some(m => m.id === 'custom-fusion-opus-swe'))
+
+    await bridge.handleCommand('fusion list', makeUiCtx())
+    assert.match(notices.at(-1).msg, /Custom Proxy Fusion presets \(1\):/)
+
+    await bridge.handleCommand('fusion disable custom-fusion-opus-swe', makeUiCtx())
+    assert.equal(runtime.fusionPresetsList()[0].enabled, false)
+    assert.equal(providers.get('devin').models.some(m => m.id === 'custom-fusion-opus-swe'), false)
+
+    await bridge.handleCommand('fusion enable opus-swe', makeUiCtx())
+    assert.equal(runtime.fusionPresetsList()[0].enabled, true)
+
+    const reportWithFusion = formatStatusReport(runtime.status(), null, Date.now(), {
+      sessionId: 'sess-ui-cache',
+      model: 'custom-fusion-opus-swe',
+      mode: 'proxy',
+      accountId: 'a',
+      inputTokens: 300,
+      outputTokens: 80,
+      reasoningTokens: 0,
+      cacheReadTokens: 1_000,
+      totalTokens: 1_380,
+      turns: 2,
+      updatedAt: new Date().toISOString(),
+      fusion: {
+        presetId: 'custom-fusion-opus-swe',
+        presetName: 'Opus + SWE',
+        leadModel: 'claude-opus-5-5',
+        sidekickModel: 'swe-2-1',
+        leadInputTokens: 200,
+        leadOutputTokens: 50,
+        leadCacheReadTokens: 600,
+        leadTurns: 1,
+        sidekickInputTokens: 100,
+        sidekickOutputTokens: 30,
+        sidekickCacheReadTokens: 400,
+        sidekickTurns: 1,
+      },
+    })
+    assert.match(reportWithFusion, /Fusion presets: 1 enabled \/ 1 configured/)
+    assert.match(reportWithFusion, /Fusion usage \(Opus \+ SWE\): Lead claude-opus-5-5=850 tok \(1x\) \| Sidekick swe-2-1=530 tok \(1x\)/)
+
+    await bridge.handleCommand('fusion remove custom-fusion-opus-swe', makeUiCtx())
+    assert.equal(runtime.fusionPresetsList().length, 0)
+
     await listeners.get('session_shutdown')()
   } finally {
     await runtime.dispose()

@@ -46,17 +46,23 @@ import { buildLayouts, loginCommand, pluginHome } from './accounts.js'
 import { asEffort, EFFORTS, FALLBACK_MODELS,                              } from './catalog.js'
 import {
   asEngineMode,
+  CUSTOM_FUSION_PREFIX,
+  DEFAULT_MAX_SIDEKICK_STEPS,
   ENGINE_MODES,
   importFromDshConfig,
+  MAX_FUSION_PRESETS,
+  MAX_SIDEKICK_PROMPT_CHARS,
   saveConfigFile,
                       
               
                   
+                    
 } from './config.js'
                                                                                                
+import { normalizeFusionPresets } from './proxy/fusion.js'
 import { resolveDevinBinary } from './preflight.js'
                                                   
-import {                        DevinRuntime,                  } from './runtime.js'
+import {                        DevinRuntime,                                     } from './runtime.js'
 import { digest } from './util.js'
 
 /** Custom API identifier declared on Devin models in Pi. */
@@ -93,7 +99,8 @@ function starterModelsFor(runtime              )                        {
     return runtime.listModels()
   }
   const live = runtime.listModels()
-  return live.length > 0 ? live : FALLBACK_MODELS
+  if (live.some(m => m.family !== 'fusion')) return live
+  return live.length > 0 ? [...FALLBACK_MODELS, ...live] : FALLBACK_MODELS
 }
 
 /** Build Pi `ProviderChatModelConfig[]` from the {@link DevinRuntime} catalog. */
@@ -726,6 +733,7 @@ export function formatStatusReport(
   status             ,
   cache                          = null,
   nowMs = Date.now(),
+  sessionUsage                      = null,
 )         {
   const engineLabel = status.engineMode === 'native' ? 'ACP (native)' : 'Proxy (GetChatMessage)'
   const lines = [
@@ -733,6 +741,18 @@ export function formatStatusReport(
     `Engine: ${engineLabel} | CLI: ${status.binary || 'not found'}${status.shortVersion && status.shortVersion !== 'unknown' ? ` (v${status.shortVersion})` : ''}`,
     `Models: ${status.models.length} enabled / ${status.availableModels.length} available | Live ACP sessions: ${status.liveSessions}`,
   ]
+  if (status.fusionPresets.length > 0) {
+    const enabledCount = status.fusionPresets.filter(preset => preset.enabled).length
+    lines.push(`Fusion presets: ${enabledCount} enabled / ${status.fusionPresets.length} configured`)
+  }
+  if (sessionUsage?.fusion) {
+    const f = sessionUsage.fusion
+    const leadTok = f.leadInputTokens + f.leadOutputTokens + f.leadCacheReadTokens
+    const sidekickTok = f.sidekickInputTokens + f.sidekickOutputTokens + f.sidekickCacheReadTokens
+    lines.push(
+      `Fusion usage (${f.presetName}): Lead ${f.leadModel}=${leadTok} tok (${f.leadTurns}x) | Sidekick ${f.sidekickModel}=${sidekickTok} tok (${f.sidekickTurns}x)`,
+    )
+  }
   if (cache) {
     const remainingMs = Date.parse(cache.expiresAt) - nowMs
     lines.push(
@@ -791,6 +811,133 @@ export function formatQuotaReport(status                  )         {
     lines.push(`  • On-demand balance: ${formatUsdMicros(q.overageBalanceMicros)}`)
   }
   return lines.join('\n')
+}
+
+function splitQuotedTokens(raw        )           {
+  const tokens           = []
+  let current = ''
+  let quote                        
+  let hasToken = false
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i] 
+    if (quote !== undefined) {
+      if (ch === '\\' && i + 1 < raw.length) {
+        current += raw[i + 1] 
+        i += 1
+        continue
+      }
+      if (ch === quote) {
+        quote = undefined
+        continue
+      }
+      current += ch
+      continue
+    }
+    if (ch === '"' || ch === '\'') {
+      quote = ch
+      hasToken = true
+      continue
+    }
+    if (/\s/.test(ch)) {
+      if (hasToken) {
+        tokens.push(current)
+        current = ''
+        hasToken = false
+      }
+      continue
+    }
+    current += ch
+    hasToken = true
+  }
+  if (hasToken) tokens.push(current)
+  return tokens
+}
+
+function parseFusionAddTokens(tokens                   )                                                                    {
+  const positional           = []
+  let leadEffort                    
+  let sidekickEffort                    
+  let maxSteps = DEFAULT_MAX_SIDEKICK_STEPS
+  let sidekickPrompt = ''
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i] 
+    const nextValue = (prefix        )                     => {
+      if (tok.startsWith(`${prefix}=`)) return tok.slice(prefix.length + 1)
+      if (tok === prefix && i + 1 < tokens.length) {
+        i += 1
+        return tokens[i] 
+      }
+      return undefined
+    }
+    if (tok === '--lead-effort' || tok.startsWith('--lead-effort=')) {
+      const val = nextValue('--lead-effort')
+      if (val === undefined) return { ok: false, error: 'Missing value for --lead-effort.' }
+      const effort = asEffort(val)
+      if (effort === undefined) return { ok: false, error: `Invalid --lead-effort "${val}". Expected: ${EFFORTS.join(', ')}.` }
+      leadEffort = effort
+      continue
+    }
+    if (tok === '--sidekick-effort' || tok.startsWith('--sidekick-effort=')) {
+      const val = nextValue('--sidekick-effort')
+      if (val === undefined) return { ok: false, error: 'Missing value for --sidekick-effort.' }
+      const effort = asEffort(val)
+      if (effort === undefined) return { ok: false, error: `Invalid --sidekick-effort "${val}". Expected: ${EFFORTS.join(', ')}.` }
+      sidekickEffort = effort
+      continue
+    }
+    if (tok === '--max-steps' || tok.startsWith('--max-steps=')) {
+      const val = nextValue('--max-steps')
+      if (val === undefined) return { ok: false, error: 'Missing value for --max-steps.' }
+      const parsed = Number(val)
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 30) {
+        return { ok: false, error: `Invalid --max-steps "${val}". Expected integer 1..30.` }
+      }
+      maxSteps = parsed
+      continue
+    }
+    if (tok === '--prompt' || tok.startsWith('--prompt=')) {
+      const val = nextValue('--prompt')
+      if (val === undefined) return { ok: false, error: 'Missing value for --prompt.' }
+      if ([...val.trim()].length > MAX_SIDEKICK_PROMPT_CHARS) {
+        return { ok: false, error: `--prompt exceeds ${MAX_SIDEKICK_PROMPT_CHARS} characters.` }
+      }
+      sidekickPrompt = val.trim()
+      continue
+    }
+    if (tok.startsWith('--')) return { ok: false, error: `Unknown option "${tok}".` }
+    positional.push(tok)
+  }
+
+  const leadModel = (positional[0] ?? '').trim()
+  const sidekickModel = (positional[1] ?? '').trim()
+  if (leadModel.length === 0 || sidekickModel.length === 0) {
+    return {
+      ok: false,
+      error: 'Usage: /devin fusion add <leadModel> <sidekickModel> [name] [--lead-effort=...] [--sidekick-effort=...] [--max-steps=1..30] [--prompt=...]',
+    }
+  }
+  if (
+    leadModel.startsWith(CUSTOM_FUSION_PREFIX) || leadModel.startsWith('fusion-')
+    || sidekickModel.startsWith(CUSTOM_FUSION_PREFIX) || sidekickModel.startsWith('fusion-')
+  ) {
+    return { ok: false, error: 'Lead and Sidekick models cannot reference another Fusion preset.' }
+  }
+  const name = positional.slice(2).join(' ').trim().slice(0, 80)
+  return {
+    ok: true,
+    preset: {
+      id: '',
+      name,
+      leadModel,
+      ...(leadEffort !== undefined ? { leadEffort } : {}),
+      sidekickModel,
+      ...(sidekickEffort !== undefined ? { sidekickEffort } : {}),
+      maxSidekickSteps: maxSteps,
+      ...(sidekickPrompt.length > 0 ? { sidekickPrompt } : {}),
+      enabled: true,
+    },
+  }
 }
 
 function splitTokens(raw        )           {
@@ -909,7 +1056,7 @@ export function registerDevinExtension(
   }
 
   const applySettingPatch = (
-    patch                                                       ,
+    patch                                                                         ,
     ctx                  ,
   )       => {
     configState.config = {
@@ -919,7 +1066,7 @@ export function registerDevinExtension(
     }
     saveConfigFile(configState.config, configState.configPath)
     runtime.configure(patch)
-    if (patch.visibleModels !== undefined) refreshProvider()
+    if (patch.visibleModels !== undefined || patch.fusionPresets !== undefined) refreshProvider()
     syncFooterStatus(ctx)
   }
 
@@ -1212,6 +1359,109 @@ export function registerDevinExtension(
     ctx.ui.notify('Unknown accounts subcommand. Use: list, add, system, apikey, login, enable, disable, remove, priority, import-dsh', 'warning')
   }
 
+  const formatFusionPresetList = (presets                         )         => {
+    if (presets.length === 0) {
+      return 'No custom Proxy Fusion presets configured. Add one with: /devin fusion add <leadModel> <sidekickModel> [name]'
+    }
+    const lines = [`Custom Proxy Fusion presets (${presets.length}):`]
+    for (const preset of presets) {
+      const lead = `${preset.leadModel}${preset.leadEffort ? ` (${preset.leadEffort})` : ''}`
+      const sidekick = `${preset.sidekickModel}${preset.sidekickEffort ? ` (${preset.sidekickEffort})` : ''}`
+      const stateLabel = preset.enabled ? 'enabled' : 'disabled'
+      const promptHint = preset.sidekickPrompt ? ` | prompt="${preset.sidekickPrompt.slice(0, 40)}"` : ''
+      lines.push(`  - ${preset.id} [${stateLabel}]: ${preset.name} | ${lead} + ${sidekick} | <=${preset.maxSidekickSteps ?? DEFAULT_MAX_SIDEKICK_STEPS} steps${promptHint}`)
+    }
+    return lines.join('\n')
+  }
+
+  const runFusionSubcommand = async (rawArgs        , ctx                         )                => {
+    const tokens = splitQuotedTokens(rawArgs)
+    if (tokens.length === 0 && ctx.hasUI) {
+      const presets = runtime.fusionPresetsList()
+      const choices = [
+        'list — Show configured Proxy Fusion presets',
+        'add — Add a custom Lead + Sidekick preset',
+        ...(presets.length > 0 ? [
+          'enable — Enable a Fusion preset',
+          'disable — Disable a Fusion preset',
+          'remove — Remove a Fusion preset',
+        ] : []),
+      ]
+      const action = await ctx.ui.select('Proxy Fusion presets (/devin fusion)', choices)
+      if (!action) return
+      const sub = action.split(' ')[0] 
+      if (sub === 'list') {
+        ctx.ui.notify(formatFusionPresetList(runtime.fusionPresetsList()), 'info')
+        return
+      }
+      if (sub === 'add') {
+        const leadModel = await ctx.ui.input('Lead planner model id (e.g. claude-opus-5-5)', 'claude-opus-5-5')
+        if (!leadModel) return
+        const sidekickModel = await ctx.ui.input('Sidekick executor model id (e.g. swe-2-1)', 'swe-2-1')
+        if (!sidekickModel) return
+        const name = await ctx.ui.input('Optional display name', `${leadModel.trim()} + ${sidekickModel.trim()}`)
+        await runFusionSubcommand(`add "${leadModel.trim()}" "${sidekickModel.trim()}" ${name ? `"${name.trim()}"` : ''}`, ctx)
+        return
+      }
+      const pickedId = await ctx.ui.select(`Select Fusion preset to ${sub}`, presets.map(p => p.id))
+      if (!pickedId) return
+      await runFusionSubcommand(`${sub} ${pickedId}`, ctx)
+      return
+    }
+
+    const sub = (tokens[0] ?? 'list').toLowerCase()
+    const current = runtime.fusionPresetsList()
+
+    if (sub === 'list') {
+      ctx.ui.notify(formatFusionPresetList(current), 'info')
+      return
+    }
+
+    if (sub === 'add') {
+      if (current.length >= MAX_FUSION_PRESETS) {
+        ctx.ui.notify(`Cannot add more than ${MAX_FUSION_PRESETS} Fusion presets.`, 'error')
+        return
+      }
+      const parsed = parseFusionAddTokens(tokens.slice(1))
+      if (!parsed.ok) {
+        ctx.ui.notify(parsed.error, 'warning')
+        return
+      }
+      const next = normalizeFusionPresets([...current, parsed.preset])
+      const created = next[next.length - 1]
+      applySettingPatch({ fusionPresets: next }, ctx)
+      const modeHint = runtime.engineMode() !== 'proxy' ? ' (runs via Dual-Context Proxy Fusion automatically)' : ''
+      ctx.ui.notify(`Added Proxy Fusion preset "${created?.id ?? ''}" (${created?.leadModel ?? ''} + ${created?.sidekickModel ?? ''})${modeHint}.`, 'info')
+      return
+    }
+
+    if (sub === 'enable' || sub === 'disable' || sub === 'remove') {
+      const target = (tokens[1] ?? '').trim()
+      if (target.length === 0) {
+        ctx.ui.notify(`Usage: /devin fusion ${sub} <presetId>`, 'warning')
+        return
+      }
+      const matched = current.find(p => p.id === target || p.id === `${CUSTOM_FUSION_PREFIX}${target}`)
+      if (matched === undefined) {
+        ctx.ui.notify(`Fusion preset "${target}" not found.`, 'error')
+        return
+      }
+      if (sub === 'remove') {
+        applySettingPatch({ fusionPresets: current.filter(p => p.id !== matched.id) }, ctx)
+        ctx.ui.notify(`Removed Fusion preset "${matched.id}".`, 'info')
+        return
+      }
+      const nextEnabled = sub === 'enable'
+      applySettingPatch({
+        fusionPresets: current.map(p => (p.id === matched.id ? { ...p, enabled: nextEnabled } : p)),
+      }, ctx)
+      ctx.ui.notify(`${nextEnabled ? 'Enabled' : 'Disabled'} Fusion preset "${matched.id}".`, 'info')
+      return
+    }
+
+    ctx.ui.notify('Unknown fusion subcommand. Use: list, add, enable, disable, remove', 'warning')
+  }
+
   const handleCommand = async (rawArgs        , ctx                         )                => {
     const tokens = splitTokens(rawArgs)
     if (tokens.length === 0) {
@@ -1223,6 +1473,7 @@ export function registerDevinExtension(
         'status — Show engine, CLI, models, and accounts',
         'quota — Inspect live plan quota & balance',
         'mode — Switch engine mode (ACP / proxy)',
+        'fusion — Manage custom Proxy Fusion presets',
         'models — List or filter exposed Devin models',
         'accounts — Manage multi-account pool & import from DSH',
         'refresh — Refresh account catalogs and quotas',
@@ -1237,7 +1488,10 @@ export function registerDevinExtension(
 
     if (cmd === 'status') {
       const sid = activeSessionId ?? ctx.sessionManager?.getSessionId?.()
-      ctx.ui.notify(formatStatusReport(runtime.status(), sid ? runtime.cacheStatus(sid) : null), 'info')
+      ctx.ui.notify(
+        formatStatusReport(runtime.status(), sid ? runtime.cacheStatus(sid) : null, Date.now(), sid ? (runtime.usage(sid) ?? null) : null),
+        'info',
+      )
       return
     }
 
@@ -1341,6 +1595,12 @@ export function registerDevinExtension(
       return
     }
 
+    if (cmd === 'fusion') {
+      const rawFusionArgs = rawArgs.trim().replace(/^fusion\b\s*/i, '')
+      await runFusionSubcommand(rawFusionArgs, ctx)
+      return
+    }
+
     if (cmd === 'refresh') {
       await runtime.warmup()
       await runtime.quota.read(undefined, true)
@@ -1350,11 +1610,11 @@ export function registerDevinExtension(
       return
     }
 
-    ctx.ui.notify('Unknown /devin subcommand. Available: status, quota, mode, models, accounts, refresh', 'warning')
+    ctx.ui.notify('Unknown /devin subcommand. Available: status, quota, mode, fusion, models, accounts, refresh', 'warning')
   }
 
   pi.registerCommand('devin', {
-    description: 'Manage Devin ACP/Proxy provider (status, quota, mode, models, accounts, refresh)',
+    description: 'Manage Devin ACP/Proxy provider (status, quota, mode, fusion, models, accounts, refresh)',
     getArgumentCompletions: (prefix) => {
       const trimmed = prefix.trimStart()
       const parts = trimmed.split(/\s+/)
@@ -1362,6 +1622,7 @@ export function registerDevinExtension(
         { value: 'status', label: 'status — Provider, engine, models, and accounts status' },
         { value: 'quota', label: 'quota — Live plan quota & balance' },
         { value: 'mode', label: 'mode — Switch acp | proxy' },
+        { value: 'fusion', label: 'fusion — Manage Proxy Fusion presets (add/list/enable/disable/remove)' },
         { value: 'models', label: 'models — List, allow, or reset models' },
         { value: 'accounts', label: 'accounts — Manage account pool' },
         { value: 'refresh', label: 'refresh — Refresh catalogs & quotas' },
@@ -1373,6 +1634,18 @@ export function registerDevinExtension(
       const arg = parts[1] ?? ''
       if (sub === 'mode') {
         return ['acp', 'proxy'].filter(v => v.startsWith(arg)).map(v => ({ value: `mode ${v}`, label: v }))
+      }
+      if (sub === 'fusion') {
+        const fusionCmds = ['list', 'add', 'enable', 'disable', 'remove']
+        if (parts.length === 2) {
+          return fusionCmds.filter(v => v.startsWith(arg)).map(v => ({ value: `fusion ${v}`, label: v }))
+        }
+        if (parts.length === 3 && (arg === 'enable' || arg === 'disable' || arg === 'remove')) {
+          const presetArg = parts[2] ?? ''
+          return runtime.fusionPresetsList()
+            .filter(p => p.id.startsWith(presetArg))
+            .map(p => ({ value: `fusion ${arg} ${p.id}`, label: p.name }))
+        }
       }
       if (sub === 'models') {
         return ['list', 'allow', 'reset'].filter(v => v.startsWith(arg)).map(v => ({ value: `models ${v}`, label: v }))

@@ -4,6 +4,8 @@
  * @module pi-devin-acp/llm-types
  */
 
+import { randomUUID } from 'node:crypto'
+
 /** Branded identifier of one tool call issued by the model. */
                                                                     
 
@@ -70,6 +72,9 @@ export class LlmError extends Error {
                                                
                                               
 
+/** Tool-call block produced inside an assistant turn. */
+                                                                        
+
 /** Message provenance metadata used to identify the provider's own turns. */
                                 
                
@@ -88,6 +93,38 @@ export class LlmError extends Error {
                                                                                        
                                                                                                                          
                                                                                        
+
+/** Create one identified user-role message. */
+export function createUserMessage(input                                                              )                 {
+  return {
+    id: randomUUID(),
+    role: 'user',
+    content: [...input.content],
+    ...(input.source !== undefined ? { source: input.source } : {}),
+  }
+}
+
+/** Create one identified assistant-role message. */
+export function createAssistantMessage(input                                                              )                 {
+  return {
+    id: randomUUID(),
+    role: 'assistant',
+    content: [...input.content],
+    ...(input.source !== undefined ? { source: input.source } : {}),
+  }
+}
+
+/** Create one identified tool-result message answering `callId`. */
+export function createToolResultMessage(input                                                                        )                 {
+  return {
+    id: randomUUID(),
+    role: 'tool',
+    toolCallId: input.callId,
+    content: [...input.content],
+    isError: input.isError,
+    source: { kind: 'tool', callId: input.callId },
+  }
+}
 
 /** Tool schema passed to the proxy chat encoder. */
                              

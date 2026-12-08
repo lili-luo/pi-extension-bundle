@@ -12,7 +12,7 @@ import { join } from 'node:path'
                                            
 import { LlmError } from './llm-types.js'
              
-                                                                         
+                                                                                                                  
                        
 import {
   AccountPool, AUTH_COOLDOWN_MS, DEFAULT_COOLDOWN_MS, SYSTEM_ACCOUNT_LABEL, TRANSIENT_COOLDOWN_MS,
@@ -29,7 +29,7 @@ import {
 } from './catalog.js'
 import {
   ENGINE_MODES, MODE_SELECTORS, PERMISSION_POLICIES, asEngineMode, current, devinModeFor, devinModeForDsh,
-                                                                                                              
+                                                                                                                                 
 } from './config.js'
 import { extractDshPolicy, inputBlocks, messageKey, openingPrompt,                    } from './history.js'
 import { readModelMetadata } from './model-metadata.js'
@@ -39,6 +39,27 @@ import {
   encodeChatRequest, encodeModelConfigsRequest, parseCliModelCacheTtls,                           
 } from './proxy/request.js'
 import { ProxyResponseAssembler } from './proxy/response.js'
+import {
+  BlockIndexMapper,
+  FUSION_SIDEKICK_TOOL,
+  FUSION_SIDEKICK_TOOL_NAME,
+  MAX_INTERNAL_HANDOFFS_PER_STEP,
+  buildLeadSystemPrompt,
+  buildSidekickSystemPrompt,
+  createProxyFusionState,
+  extractMatchingToolResults,
+  formatSidekickBrief,
+  fusionAssistantMessage,
+  fusionToolResultMessage,
+  fusionUserMessage,
+  mergeTokenUsage,
+  normalizeFusionPresets,
+  parseSidekickArgs,
+  resolveFusionSpec,
+  syncLeadMessages,
+                        
+                          
+} from './proxy/fusion.js'
 import { streamChat,                 } from './proxy/stream.js'
 import { binarySignature, runDevinPreflight,                                                                     } from './preflight.js'
 import { DEFAULT_QUOTA_ENDPOINT, DevinQuotaReader,                                                          } from './quota.js'
@@ -101,7 +122,24 @@ import { KeyedMutex, delay, digest } from './util.js'
                                      
                           
                              
+                                
                          
+ 
+
+/** Lead vs Sidekick token split for one Fusion session. */
+                                       
+                  
+                    
+                   
+                       
+                         
+                          
+                             
+                   
+                             
+                              
+                                 
+                       
  
 
 /** Accumulated token usage of one DSH session served by the Devin runtime. */
@@ -127,6 +165,8 @@ import { KeyedMutex, delay, digest } from './util.js'
                         
                
                    
+                                                                    
+                               
  
 
 /** Prompt-cache expiry countdown derived from the latest turn timestamp and server keepalive TTL. */
@@ -231,6 +271,7 @@ import { KeyedMutex, delay, digest } from './util.js'
                        
                                  
                          
+                               
                             
                                      
                           
@@ -376,6 +417,7 @@ const LOW_MEMORY_IDLE_TTL_MS = 60_000
 export class DevinRuntime {
                    conversations = new Map                      ()
                    proxySessions = new Map                                                                                ()
+                   fusionStates = new Map                          ()
                    sessionUsage = new Map                      ()
                    sessionLinks = new Map                           ()
           sessionLinksLoaded = false
@@ -614,6 +656,50 @@ export class DevinRuntime {
     return this.overrides.contextWindow ?? current(this.config.contextWindow) ?? 0
   }
 
+  /** @returns normalized custom proxy-Fusion presets. */
+  fusionPresetsList()                 {
+    return normalizeFusionPresets(this.overrides.fusionPresets ?? current(this.config.fusionPresets) ?? [])
+  }
+
+  /** @returns normalized custom presets ready for settings persistence. */
+  storedFusionPresets()                 {
+    return this.fusionPresetsList()
+  }
+
+          findFusionPreset(id        )                           {
+    return this.fusionPresetsList().find(preset => preset.id === id)
+  }
+
+          customFusionModelOf(preset              )             {
+    const lead = this.catalog.find(preset.leadModel)
+    const leadEffort = asEffort(preset.leadEffort)
+    const efforts = lead !== undefined ? [...lead.efforts] : []
+    const defaultEffort = leadEffort ?? lead?.defaultEffort
+    const sidekick = this.catalog.find(preset.sidekickModel)
+    return {
+      id: preset.id,
+      value: preset.id,
+      name: preset.name,
+      family: 'fusion',
+      tier: 'flagship',
+      summary: `Proxy Fusion · ${lead?.name ?? preset.leadModel} + ${sidekick?.name ?? preset.sidekickModel}`,
+      contextWindow: lead?.contextWindow ?? DEFAULT_CONTEXT_WINDOW,
+      ...lead?.maxOutputTokens !== undefined ? { maxOutputTokens: lead.maxOutputTokens } : {},
+      supportsImages: lead?.supportsImages ?? true,
+      efforts,
+      defaultEffort,
+    }
+  }
+
+          customFusionModels()               {
+    if (this.engineMode() !== 'proxy') return []
+    const hasSignedInEnabled = this.pool.list().some(layout => layout.enabled && existsSync(layout.credentialsPath))
+    if (!hasSignedInEnabled) return []
+    return this.fusionPresetsList()
+      .filter(preset => preset.enabled)
+      .map(preset => this.customFusionModelOf(preset))
+  }
+
   /**
    * @param model - canonical model id.
    * @returns context window in tokens.
@@ -621,7 +707,7 @@ export class DevinRuntime {
   contextWindowFor(model         )         {
     const declared = this.configuredContextWindow()
     if (declared > 0) return declared
-    return (model !== undefined ? this.catalog.find(model)?.contextWindow : undefined) ?? DEFAULT_CONTEXT_WINDOW
+    return (model !== undefined ? this.findModel(model)?.contextWindow : undefined) ?? DEFAULT_CONTEXT_WINDOW
   }
 
   /** @returns the active mode selector. */
@@ -698,6 +784,7 @@ export class DevinRuntime {
    * @returns whether the model passes the provider allowlist.
    */
           providerAllows(value        )          {
+    if (this.findFusionPreset(value) !== undefined) return true
     const allow = this.visibleModelsList()
     return allow.length === 0 || this.listed(allow, value)
   }
@@ -712,26 +799,31 @@ export class DevinRuntime {
     return this.catalog.list(this.pool.list().map(layout => layout.id))
   }
 
-  /** @returns models offered in the picker: catalog entries at least one enabled account can actually serve. */
+  /** @returns models offered in the picker: catalog entries plus enabled custom proxy-Fusion presets. */
   listModels()               {
-    return this.allModels().filter(model => this.providerAllows(model.value)
+    const catalogModels = this.allModels().filter(model => this.providerAllows(model.value)
       && this.pool.list().some(layout => layout.enabled && this.eligible(layout, model.value) && this.catalog.valuesOf(layout.id)?.includes(model.value) === true))
+    return [...catalogModels, ...this.customFusionModels()]
   }
 
   /**
    * @param model - picker model id.
-   * @returns the value `session/set_config_option` accepts.
+   * @returns the value `session/set_config_option` accepts, or the custom preset id unchanged.
    */
   resolveModel(model        )         {
+    if (this.findFusionPreset(model) !== undefined) return model
     return this.catalog.resolve(model)
   }
 
   /**
-   * @param id - route id or option value.
-   * @returns the catalog model, or undefined.
+   * @param id - route id, option value, or custom Fusion preset id.
+   * @returns the catalog or custom Fusion model, or undefined.
    */
   findModel(id        )                         {
-    return this.catalog.find(id)
+    const catalogEntry = this.catalog.find(id)
+    if (catalogEntry !== undefined) return catalogEntry
+    const preset = this.findFusionPreset(id)
+    return preset === undefined ? undefined : this.customFusionModelOf(preset)
   }
 
   /**
@@ -748,6 +840,7 @@ export class DevinRuntime {
         .map(([key, value]) => [key, value.trim()]))
     }
     if (next.visibleModels !== undefined) next.visibleModels = cleanModelList(next.visibleModels)
+    if (next.fusionPresets !== undefined) next.fusionPresets = normalizeFusionPresets(next.fusionPresets)
     if (next.accounts !== undefined) {
       // Resolve through the layouts first so a malformed list fails before it is adopted.
       next.accounts = buildLayouts({ home: this.config.home ?? '', accounts: next.accounts, env: this.host.env() }).map(accountProfileOf)
@@ -757,7 +850,7 @@ export class DevinRuntime {
       this.syncAccounts()
       void this.refreshAccounts()
     }
-    const modelsAffected = ['displayName', 'modelDisplayNames', 'contextWindow', 'visibleModels', 'accounts'].some(key => key in next)
+    const modelsAffected = ['displayName', 'modelDisplayNames', 'contextWindow', 'visibleModels', 'accounts', 'engineMode', 'fusionPresets'].some(key => key in next)
     if (modelsAffected && !this.disposed) this.host.onModelsChanged()
     return this.status()
   }
@@ -1518,7 +1611,7 @@ export class DevinRuntime {
       ? (Number.isFinite(sessionMs) && sessionMs > 0 ? sessionMs : dbMs)
       : Math.max(dbMs, Number.isFinite(sessionMs) && sessionMs > 0 ? sessionMs : 0)
     if (lastMs <= 0) return null
-    const model = resolvedSession?.model ?? ''
+    const model = resolvedSession?.fusion?.leadModel ?? resolvedSession?.model ?? ''
     const { ttlMs, source } = this.cacheTtlFor(model, telemetry)
     return {
       expiresAt: new Date(lastMs + ttlMs).toISOString(),
@@ -1641,6 +1734,18 @@ export class DevinRuntime {
       summary: signedIn.length === 0 ? 'Not logged in' : `${String(signedIn.length)} account(s)`,
       credentialsPath: '',
     }
+    const customModels                     = this.customFusionModels().map(model => ({
+      id: model.id,
+      name: this.modelDisplayName(model.id, model.name),
+      rawName: model.name,
+      family: model.family,
+      tier: model.tier,
+      summary: model.summary,
+      contextWindow: this.contextWindowFor(model.id),
+      supportsImages: model.supportsImages,
+      efforts: [...model.efforts],
+      enabled: true,
+    }))
     const quota = this.quotaStatus()
     return {
       state,
@@ -1664,7 +1769,8 @@ export class DevinRuntime {
       contextWindow: this.contextWindowFor(),
       configuredContextWindow: this.configuredContextWindow(),
       visibleModels: this.routedList(allow),
-      models: availableModels.filter(model => routable.has(model.id)),
+      fusionPresets: this.fusionPresetsList(),
+      models: [...availableModels.filter(model => routable.has(model.id)), ...customModels],
       availableModels,
       modes: MODE_SELECTORS,
       permissionPolicies: PERMISSION_POLICIES,
@@ -1747,6 +1853,79 @@ export class DevinRuntime {
     })
   }
 
+          recordFusionUsage(
+    sessionId                    ,
+    accountId        ,
+    spec                    ,
+    role                     ,
+    usage                        ,
+    incrementTurn         ,
+  )       {
+    const u = usage ?? { inputTokens: 0, outputTokens: 0, totalTokens: 0 }
+    const slot = this.slots.get(accountId)
+    const turnTotal = u.totalTokens ?? (u.inputTokens + u.outputTokens + (u.cacheReadTokens ?? 0) + (u.cacheWriteTokens ?? 0))
+    if (slot !== undefined) {
+      slot.usage.inputTokens += u.inputTokens
+      slot.usage.outputTokens += u.outputTokens
+      slot.usage.totalTokens += turnTotal
+    }
+    if (typeof sessionId !== 'string' || sessionId.length === 0) return
+    const prev = this.sessionUsage.get(sessionId)
+    const prevFusion = prev?.fusion?.presetId === spec.id
+      ? prev.fusion
+      : {
+          presetId: spec.id,
+          presetName: spec.name,
+          leadModel: spec.leadModel,
+          sidekickModel: spec.sidekickModel,
+          leadInputTokens: 0,
+          leadOutputTokens: 0,
+          leadCacheReadTokens: 0,
+          leadTurns: 0,
+          sidekickInputTokens: 0,
+          sidekickOutputTokens: 0,
+          sidekickCacheReadTokens: 0,
+          sidekickTurns: 0,
+        }
+    const cacheRead = u.cacheReadTokens ?? 0
+    const nextFusion                       = role === 'lead'
+      ? {
+          ...prevFusion,
+          leadInputTokens: prevFusion.leadInputTokens + u.inputTokens,
+          leadOutputTokens: prevFusion.leadOutputTokens + u.outputTokens,
+          leadCacheReadTokens: prevFusion.leadCacheReadTokens + cacheRead,
+          leadTurns: prevFusion.leadTurns + 1,
+        }
+      : {
+          ...prevFusion,
+          sidekickInputTokens: prevFusion.sidekickInputTokens + u.inputTokens,
+          sidekickOutputTokens: prevFusion.sidekickOutputTokens + u.outputTokens,
+          sidekickCacheReadTokens: prevFusion.sidekickCacheReadTokens + cacheRead,
+          sidekickTurns: prevFusion.sidekickTurns + 1,
+        }
+    const promptTokens = u.inputTokens + (u.cacheReadTokens ?? 0) + (u.cacheWriteTokens ?? 0)
+    const nextContext = role === 'lead' && promptTokens > 0 ? promptTokens : prev?.contextTokens
+    const nextBilled = (prev?.billedTokens ?? prev?.totalTokens ?? 0) + turnTotal
+    const nextCalls = (prev?.internalCalls ?? prev?.turns ?? 0) + 1
+    this.sessionUsage.set(sessionId, {
+      sessionId,
+      model: spec.id,
+      mode: 'proxy',
+      accountId,
+      inputTokens: (prev?.inputTokens ?? 0) + u.inputTokens,
+      outputTokens: (prev?.outputTokens ?? 0) + u.outputTokens,
+      reasoningTokens: (prev?.reasoningTokens ?? 0) + (u.reasoningTokens ?? 0),
+      cacheReadTokens: (prev?.cacheReadTokens ?? 0) + cacheRead,
+      totalTokens: (prev?.totalTokens ?? 0) + turnTotal,
+      ...nextContext !== undefined ? { contextTokens: nextContext } : {},
+      billedTokens: nextBilled,
+      internalCalls: nextCalls,
+      turns: (prev?.turns ?? 0) + (incrementTurn ? 1 : 0),
+      updatedAt: new Date().toISOString(),
+      fusion: nextFusion,
+    })
+  }
+
   /** Whether the live session already consumed a prefix of the request history. */
           prefixIntact(conv              , system        , messages                           )          {
     if (conv.sessionId === undefined || conv.proc === undefined || !conv.proc.alive) return false
@@ -1815,16 +1994,40 @@ export class DevinRuntime {
     return session
   }
 
-  ;       async *streamProxy(options                 , model        )                              {
-    if (this.modelConfigsLoadedAt === 0 && this.host.fetchProto !== undefined) {
-      void this.refreshModelCacheTtls(false)
-    }
+  ;       async *streamProxyCall(params   
+                                
+                 
+                              
+                            
+                                       
+                              
+                                            
+                       
+                                       
+                               
+                       
+                            
+                            
+                          
+                             
+   )                               
+                     
+                     
+                
+                              
+                                 
+                              
+     {
     const tried = new Set        ()
     const failures           = []
-    const convKey = this.conversationKey(options)
+    const eligibility = this.catalog.resolve(params.eligibilityModel)
     for (;;) {
-      const layout = this.pool.choose(undefined, candidate => !tried.has(candidate.id) && this.eligible(candidate, model), () => 0)
-      if (layout === undefined) throw this.noAccountError(model, failures)
+      const layout = this.pool.choose(
+        params.preferredAccountId,
+        candidate => !tried.has(candidate.id) && this.eligible(candidate, eligibility),
+        () => 0,
+      )
+      if (layout === undefined) throw this.noAccountError(eligibility, failures)
       tried.add(layout.id)
       const slot = this.slotOf(layout.id)
       const credential = slot.credential
@@ -1833,22 +2036,76 @@ export class DevinRuntime {
         continue
       }
       const version = this.preflight?.shortVersion
-      const proxySession = this.proxySessionFor(convKey, layout.id)
+      const proxySession = params.fixedSession ?? this.proxySessionFor(params.sessionSeed, layout.id)
+      const reqOptions                  = {
+        ...params.baseOptions,
+        model: params.model,
+        messages: [...params.messages],
+        ...params.system !== undefined ? { system: params.system } : {},
+        ...params.tools !== undefined ? { tools: [...params.tools] } : {},
+      }
       const body = await encodeChatRequest({
         apiKey: credential.apiKey,
         version: version !== undefined && version !== 'unknown' ? version : '',
         platform: process.platform === 'win32' ? 'windows' : process.platform,
-        modelUid: this.proxyModelUid(model, options.reasoningEffort),
+        modelUid: this.proxyModelUid(params.model, params.effort),
         session: proxySession,
-        options,
+        options: reqOptions,
         resolveImage: this.safeResolveImage(),
       })
       const assembler = new ProxyResponseAssembler()
+      const reasoningParts           = []
+      const textParts           = []
+      const toolCalls                  = []
       let turnUsage                        
+      let finishReason               = { kind: 'stop' }
       let yielded = false
       let switchAccount = false
-      const signal = options.signal ?? new AbortController().signal
+      const signal = params.baseOptions.signal ?? new AbortController().signal
       const fetchImpl = this.host.fetchProxy
+
+      const emitChunk = function* (chunk             )                         {
+        switch (chunk.type) {
+          case 'block-start': {
+            const allow = (chunk.blockType === 'text' && params.streamText)
+              || (chunk.blockType === 'reasoning' && params.streamReasoning)
+              || (chunk.blockType === 'tool-call' && params.streamToolCalls)
+            if (allow) yield params.mapper ? params.mapper.remap(chunk) : chunk
+            return
+          }
+          case 'text-delta':
+            textParts.push(chunk.text)
+            if (params.streamText) yield params.mapper ? params.mapper.remap(chunk) : chunk
+            return
+          case 'reasoning-delta':
+            reasoningParts.push(chunk.text)
+            if (params.streamReasoning) yield params.mapper ? params.mapper.remap(chunk) : chunk
+            return
+          case 'tool-call-delta':
+            if (params.streamToolCalls) yield params.mapper ? params.mapper.remap(chunk) : chunk
+            return
+          case 'block-end': {
+            if (chunk.block.type === 'tool-call') {
+              toolCalls.push(chunk.block)
+              if (params.streamToolCalls) yield params.mapper ? params.mapper.remap(chunk) : chunk
+            } else if (chunk.block.type === 'text') {
+              if (params.streamText) yield params.mapper ? params.mapper.remap(chunk) : chunk
+            } else if (chunk.block.type === 'reasoning') {
+              if (params.streamReasoning) yield params.mapper ? params.mapper.remap(chunk) : chunk
+            }
+            return
+          }
+          case 'usage':
+            turnUsage = chunk.usage
+            if (!params.deferTerminal) yield chunk
+            return
+          case 'finish':
+            finishReason = chunk.reason
+            if (!params.deferTerminal) yield chunk
+            return
+        }
+      }
+
       try {
         for await (const event of streamChat({
           endpoint: credential.apiServerUrl,
@@ -1867,16 +2124,23 @@ export class DevinRuntime {
               break
             }
             for (const chunk of assembler.finish({ kind: 'error', failure: event.failure })) {
-              if (chunk.type === 'usage') turnUsage = chunk.usage
-              yield chunk
+              yield* emitChunk(chunk)
             }
-            if (turnUsage !== undefined) this.recordSessionUsage(options.sessionId, layout.id, model, 'proxy', turnUsage)
-            return
+            return {
+              accountId: layout.id,
+              reasoning: reasoningParts.join(''),
+              text: textParts.join(''),
+              toolCalls,
+              usage: turnUsage,
+              finishReason,
+            }
           }
           for (const chunk of assembler.push(event.delta)) {
-            if (chunk.type === 'usage') turnUsage = chunk.usage
-            yielded = true
-            yield chunk
+            if (
+              chunk.type === 'text-delta' || chunk.type === 'reasoning-delta'
+              || (chunk.type === 'block-end' && chunk.block.type === 'tool-call')
+            ) yielded = true
+            yield* emitChunk(chunk)
           }
         }
       } catch (error) {
@@ -1890,12 +2154,290 @@ export class DevinRuntime {
       }
       if (switchAccount) continue
       for (const chunk of assembler.finish()) {
-        if (chunk.type === 'usage') turnUsage = chunk.usage
-        yield chunk
+        yield* emitChunk(chunk)
       }
       this.pool.touch(layout.id)
-      if (turnUsage !== undefined) this.recordSessionUsage(options.sessionId, layout.id, model, 'proxy', turnUsage)
+      return {
+        accountId: layout.id,
+        reasoning: reasoningParts.join(''),
+        text: textParts.join(''),
+        toolCalls,
+        usage: turnUsage,
+        finishReason,
+      }
+    }
+  }
+
+  ;       async *streamProxyFusion(options                 , spec                    )                              {
+    const convKey = this.conversationKey(options)
+    let state = this.fusionStates.get(convKey)
+    if (state === undefined || state.specId !== spec.id) {
+      state = createProxyFusionState(spec.id)
+      this.fusionStates.set(convKey, state)
+    }
+    state.lastUsed = Date.now()
+
+    const mapper = new BlockIndexMapper()
+    const hostTools = options.tools ?? []
+    let mergedUsage                        
+    let countedHostTurn = false
+    let lastAccountId                    
+    let handoffs = 0
+
+    while (handoffs <= MAX_INTERNAL_HANDOFFS_PER_STEP) {
+      if (state.phase === 'sidekick' && state.activeSidekick !== undefined) {
+        const active = state.activeSidekick
+        if (handoffs === 0) {
+          const matchedTools = extractMatchingToolResults(options.messages, active.pendingToolCallIds)
+          if (matchedTools === undefined) {
+            state.activeSidekick = undefined
+            state.phase = 'lead'
+            state.leadMessages = []
+            state.pendingLeadToolCallIds = []
+            continue
+          }
+          active.messages.push(...matchedTools)
+          active.pendingToolCallIds = []
+        }
+
+        const atStepLimit = active.steps >= spec.maxSidekickSteps
+        if (atStepLimit) {
+          active.messages.push(fusionUserMessage('Sidekick step limit reached. Do not invoke any tools; return a concise summary of findings, edits, and remaining checks for the Lead model now.'))
+        }
+
+        let callResult   
+                           
+                           
+                      
+                                    
+                                       
+                                    
+                     
+        let sidekickFailed                    
+
+        try {
+          mapper.beginCall()
+          callResult = yield* this.streamProxyCall({
+            baseOptions: options,
+            model: spec.sidekickModel,
+            effort: spec.sidekickEffort,
+            eligibilityModel: spec.custom ? spec.sidekickModel : spec.id,
+            messages: active.messages,
+            system: buildSidekickSystemPrompt(options.system, spec),
+            tools: atStepLimit ? [] : hostTools,
+            sessionSeed: `${convKey}:sidekick`,
+            fixedSession: active.session,
+            ...lastAccountId !== undefined ? { preferredAccountId: lastAccountId } : {},
+            streamText: false,
+            streamReasoning: true,
+            streamToolCalls: false,
+            deferTerminal: true,
+            mapper,
+          })
+          lastAccountId = callResult.accountId
+          this.recordFusionUsage(options.sessionId, callResult.accountId, spec, 'sidekick', callResult.usage, !countedHostTurn)
+          countedHostTurn = true
+          mergedUsage = mergeTokenUsage(mergedUsage, callResult.usage)
+          if (callResult.finishReason.kind === 'aborted' || options.signal?.aborted) {
+            if (mergedUsage !== undefined) yield { type: 'usage', usage: mergedUsage }
+            yield { type: 'finish', reason: callResult.finishReason }
+            return
+          }
+          if (callResult.finishReason.kind === 'error') {
+            sidekickFailed = callResult.finishReason.failure.message
+          }
+        } catch (error) {
+          const failure = classifyError(error)
+          if (options.signal?.aborted || failure.code === 'CLIENT_ABORT' || failure.code === 'ABORTED') throw error
+          sidekickFailed = failure.message
+        }
+
+        if (sidekickFailed !== undefined || callResult === undefined) {
+          for (const chunk of mapper.emitReasoningNote(`[Fusion ← ${spec.sidekickModel} 异常，转交主模型处理: ${sidekickFailed ?? 'unknown'}]\n`)) yield chunk
+          state.leadMessages.push(fusionToolResultMessage(
+            active.leadCallId,
+            `Sidekick execution failed (${sidekickFailed ?? 'unknown error'}). Continue or handle directly in the Lead context.`,
+            true,
+          ))
+          state.activeSidekick = undefined
+          state.phase = 'lead'
+          handoffs += 1
+          continue
+        }
+
+        if (callResult.toolCalls.length > 0 && !atStepLimit) {
+          const assistantContent                 = []
+          if (callResult.reasoning.length > 0) assistantContent.push({ type: 'reasoning', text: callResult.reasoning })
+          if (callResult.text.length > 0) {
+            assistantContent.push({ type: 'text', text: callResult.text })
+            const textIdx = mapper.allocate()
+            yield { type: 'block-start', index: textIdx, blockType: 'text' }
+            yield { type: 'text-delta', index: textIdx, text: callResult.text }
+            yield { type: 'block-end', index: textIdx, block: { type: 'text', text: callResult.text } }
+          }
+          assistantContent.push(...callResult.toolCalls)
+          active.messages.push(fusionAssistantMessage(options.provider, spec.sidekickModel, assistantContent))
+          for (const call of callResult.toolCalls) {
+            for (const chunk of mapper.emitToolCall(call)) yield chunk
+          }
+          active.pendingToolCallIds = callResult.toolCalls.map(c => String(c.id))
+          active.steps += 1
+          state.lastUsed = Date.now()
+          if (mergedUsage !== undefined) yield { type: 'usage', usage: mergedUsage }
+          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+          return
+        }
+
+        const totalSteps = active.steps + 1
+        for (const chunk of mapper.emitReasoningNote(`[Fusion ← ${spec.sidekickModel} 已完成 (${String(totalSteps)} 步)，返回主模型验收]\n`)) yield chunk
+        const summary = callResult.text.trim()
+          || (atStepLimit ? '(Sidekick reached the step limit without producing a final summary.)' : '(Sidekick completed without summary.)')
+        state.leadMessages.push(fusionToolResultMessage(active.leadCallId, summary, false))
+        state.activeSidekick = undefined
+        state.phase = 'lead'
+        state.lastUsed = Date.now()
+        handoffs += 1
+        continue
+      }
+
+      if (handoffs === 0) syncLeadMessages(state, options.messages)
+      const canDelegate = handoffs < MAX_INTERNAL_HANDOFFS_PER_STEP && hostTools.length > 0
+      const leadTools = canDelegate ? [...hostTools, FUSION_SIDEKICK_TOOL] : hostTools
+
+      mapper.beginCall()
+      const callResult = yield* this.streamProxyCall({
+        baseOptions: options,
+        model: spec.leadModel,
+        effort: spec.leadEffort ?? options.reasoningEffort,
+        eligibilityModel: spec.custom ? spec.leadModel : spec.id,
+        messages: state.leadMessages,
+        system: canDelegate ? buildLeadSystemPrompt(options.system, spec) : options.system,
+        tools: leadTools,
+        sessionSeed: `${convKey}:lead`,
+        ...lastAccountId !== undefined ? { preferredAccountId: lastAccountId } : {},
+        streamText: true,
+        streamReasoning: true,
+        streamToolCalls: false,
+        deferTerminal: true,
+        mapper,
+      })
+      lastAccountId = callResult.accountId
+      this.recordFusionUsage(options.sessionId, callResult.accountId, spec, 'lead', callResult.usage, !countedHostTurn)
+      countedHostTurn = true
+      mergedUsage = mergeTokenUsage(mergedUsage, callResult.usage)
+
+      if (callResult.finishReason.kind === 'error' || callResult.finishReason.kind === 'aborted') {
+        if (mergedUsage !== undefined) yield { type: 'usage', usage: mergedUsage }
+        yield { type: 'finish', reason: callResult.finishReason }
+        return
+      }
+
+      const sidekickCall = canDelegate
+        ? callResult.toolCalls.find(call => call.name === FUSION_SIDEKICK_TOOL_NAME)
+        : undefined
+      if (sidekickCall !== undefined) {
+        const assistantContent                 = []
+        if (callResult.reasoning.length > 0) assistantContent.push({ type: 'reasoning', text: callResult.reasoning })
+        if (callResult.text.length > 0) assistantContent.push({ type: 'text', text: callResult.text })
+        assistantContent.push(...callResult.toolCalls)
+        state.leadMessages.push(fusionAssistantMessage(options.provider, spec.leadModel, assistantContent))
+        for (const extraCall of callResult.toolCalls) {
+          if (extraCall.id === sidekickCall.id) continue
+          state.leadMessages.push(fusionToolResultMessage(
+            extraCall.id,
+            `Deferred while ${FUSION_SIDEKICK_TOOL_NAME} executes; re-issue after Sidekick finishes if still needed.`,
+            false,
+          ))
+        }
+        const parsed = parseSidekickArgs(sidekickCall.arguments)
+        const note = `[Fusion → ${spec.sidekickModel}] ${parsed.task.replace(/\s+/g, ' ').slice(0, 160)}\n`
+        for (const chunk of mapper.emitReasoningNote(note)) yield chunk
+        const systemMessages = options.messages.filter(m => m.role === 'system')
+        state.activeSidekick = {
+          leadCallId: sidekickCall.id,
+          task: parsed.task,
+          messages: [...systemMessages, fusionUserMessage(formatSidekickBrief(parsed.task, parsed.context))],
+          pendingToolCallIds: [],
+          steps: 0,
+          session: createProxySession(),
+        }
+        state.phase = 'sidekick'
+        state.lastUsed = Date.now()
+        handoffs += 1
+        continue
+      }
+
+      const regularCalls = callResult.toolCalls.filter(call => call.name !== FUSION_SIDEKICK_TOOL_NAME)
+      for (const call of regularCalls) {
+        for (const chunk of mapper.emitToolCall(call)) yield chunk
+      }
+      if (callResult.reasoning.length > 0 || callResult.text.length > 0 || regularCalls.length > 0) {
+        const assistantContent                 = []
+        if (callResult.reasoning.length > 0) assistantContent.push({ type: 'reasoning', text: callResult.reasoning })
+        if (callResult.text.length > 0) assistantContent.push({ type: 'text', text: callResult.text })
+        assistantContent.push(...regularCalls)
+        state.leadMessages.push(fusionAssistantMessage(options.provider, spec.leadModel, assistantContent))
+      }
+      state.pendingLeadToolCallIds = regularCalls.map(call => String(call.id))
+      state.lastUsed = Date.now()
+      if (mergedUsage !== undefined) yield { type: 'usage', usage: mergedUsage }
+      const terminalReason = regularCalls.length > 0
+        ? { kind: 'tool-calls'          }
+        : (callResult.finishReason.kind === 'tool-calls' ? { kind: 'stop'          } : callResult.finishReason)
+      yield { type: 'finish', reason: terminalReason }
       return
+    }
+
+    if (mergedUsage !== undefined) yield { type: 'usage', usage: mergedUsage }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }
+
+  ;       async *streamProxy(options                 , model        )                              {
+    if (this.modelConfigsLoadedAt === 0 && this.host.fetchProto !== undefined) {
+      void this.refreshModelCacheTtls(false)
+    }
+    const fusionSpec = resolveFusionSpec(model, this.fusionPresetsList())
+    if (fusionSpec !== undefined) {
+      if ((options.purpose ?? 'main') === 'main' && (options.tools?.length ?? 0) > 0) {
+        yield* this.streamProxyFusion(options, fusionSpec)
+        return
+      }
+      const single = yield* this.streamProxyCall({
+        baseOptions: options,
+        model: fusionSpec.leadModel,
+        effort: fusionSpec.leadEffort ?? options.reasoningEffort,
+        eligibilityModel: fusionSpec.custom ? fusionSpec.leadModel : model,
+        messages: options.messages,
+        system: options.system,
+        tools: options.tools,
+        sessionSeed: this.conversationKey(options),
+        streamText: true,
+        streamReasoning: true,
+        streamToolCalls: true,
+        deferTerminal: false,
+      })
+      if (single.usage !== undefined) {
+        this.recordSessionUsage(options.sessionId, single.accountId, fusionSpec.id, 'proxy', single.usage)
+      }
+      return
+    }
+
+    const single = yield* this.streamProxyCall({
+      baseOptions: options,
+      model,
+      effort: options.reasoningEffort,
+      eligibilityModel: model,
+      messages: options.messages,
+      system: options.system,
+      tools: options.tools,
+      sessionSeed: this.conversationKey(options),
+      streamText: true,
+      streamReasoning: true,
+      streamToolCalls: true,
+      deferTerminal: false,
+    })
+    if (single.usage !== undefined) {
+      this.recordSessionUsage(options.sessionId, single.accountId, model, 'proxy', single.usage)
     }
   }
 
@@ -1935,7 +2477,7 @@ export class DevinRuntime {
     this.syncAccounts()
     const model = this.resolveModel(options.model)
     if (!this.providerAllows(model)) throw new LlmError(labeled('UNKNOWN_MODEL', 'Devin model is hidden in Settings'), 'UNKNOWN_MODEL')
-    if (this.engineMode() === 'proxy') {
+    if (this.engineMode() === 'proxy' || this.findFusionPreset(options.model) !== undefined) {
       yield* this.streamProxy(options, model)
       return
     }
@@ -2258,6 +2800,9 @@ export class DevinRuntime {
     for (const [key, entry] of [...this.proxySessions.entries()]) {
       if (now - entry.lastUsed > effectiveMainTtl) this.proxySessions.delete(key)
     }
+    for (const [key, state] of [...this.fusionStates.entries()]) {
+      if (now - state.lastUsed > effectiveMainTtl) this.fusionStates.delete(key)
+    }
     for (const slot of this.slots.values()) {
       if (!slot.proc?.alive || this.liveSessionsOf(slot.layout.id) > 0 || slot.probing > 0) {
         slot.idleSince = undefined
@@ -2289,6 +2834,7 @@ export class DevinRuntime {
     for (const conv of this.conversations.values()) this.resetConversation(conv)
     this.conversations.clear()
     this.proxySessions.clear()
+    this.fusionStates.clear()
     await Promise.all([...this.slots.values()].map(async (slot) => {
       const proc = slot.proc
       slot.proc = undefined
