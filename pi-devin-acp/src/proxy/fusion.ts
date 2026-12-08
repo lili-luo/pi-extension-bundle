@@ -97,6 +97,7 @@ export interface ProxyFusionState {
   hostUserCount: number
   pendingLeadToolCallIds: string[]
   activeSidekick?: ActiveSidekickState | undefined
+  inFlight?: number
   lastUsed: number
 }
 
@@ -288,6 +289,7 @@ export function createProxyFusionState(specId: string, now = Date.now()): ProxyF
     hostLastUserDigest: '',
     hostUserCount: 0,
     pendingLeadToolCallIds: [],
+    inFlight: 0,
     lastUsed: now,
   }
 }

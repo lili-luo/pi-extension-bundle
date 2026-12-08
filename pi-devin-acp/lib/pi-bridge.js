@@ -45,7 +45,9 @@ import {
 import { buildLayouts, loginCommand, pluginHome } from './accounts.js'
 import { asEffort, EFFORTS, FALLBACK_MODELS,                              } from './catalog.js'
 import {
+  asCacheKeepaliveMode,
   asEngineMode,
+  CACHE_KEEPALIVE_MODES,
   CUSTOM_FUSION_PREFIX,
   DEFAULT_MAX_SIDEKICK_STEPS,
   ENGINE_MODES,
@@ -724,7 +726,8 @@ function formatFooterStatus(runtime              , sessionId         , nowMs = D
   const acctText = enabledAccounts > 1 ? ` · ${enabledAccounts} accts` : ''
   const cache = sessionId ? runtime.cacheStatus(sessionId) : null
   const remainingMs = cache ? Date.parse(cache.expiresAt) - nowMs : 0
-  const cacheText = remainingMs > 0 ? ` · cache ${formatCacheCompact(remainingMs)}` : ''
+  const kaTag = cache?.pings ? ` ↻${cache.pings}` : (cache?.keepalive ? ' ↻' : '')
+  const cacheText = remainingMs > 0 ? ` · cache ${formatCacheCompact(remainingMs)}${kaTag}` : ''
   return `devin: ${mode}${acctText}${cacheText}`
 }
 
@@ -736,9 +739,10 @@ export function formatStatusReport(
   sessionUsage                      = null,
 )         {
   const engineLabel = status.engineMode === 'native' ? 'ACP (native)' : 'Proxy (GetChatMessage)'
+  const keepaliveSuffix = status.engineMode === 'proxy' ? ` | Keepalive: ${status.cacheKeepalive}` : ''
   const lines = [
     `Provider: ${status.displayName} (state: ${status.state} — ${status.detail})`,
-    `Engine: ${engineLabel} | CLI: ${status.binary || 'not found'}${status.shortVersion && status.shortVersion !== 'unknown' ? ` (v${status.shortVersion})` : ''}`,
+    `Engine: ${engineLabel}${keepaliveSuffix} | CLI: ${status.binary || 'not found'}${status.shortVersion && status.shortVersion !== 'unknown' ? ` (v${status.shortVersion})` : ''}`,
     `Models: ${status.models.length} enabled / ${status.availableModels.length} available | Live ACP sessions: ${status.liveSessions}`,
   ]
   if (status.fusionPresets.length > 0) {
@@ -755,9 +759,10 @@ export function formatStatusReport(
   }
   if (cache) {
     const remainingMs = Date.parse(cache.expiresAt) - nowMs
+    const kaNote = `${cache.keepalive ? ' · keepalive active' : ''}${cache.pings ? ` (renewed ${cache.pings}x)` : ''}`
     lines.push(
       remainingMs > 0
-        ? `Prompt cache: ${formatCacheCompact(remainingMs)} remaining (${cache.source})`
+        ? `Prompt cache: ${formatCacheCompact(remainingMs)} remaining (${cache.source})${kaNote}`
         : `Prompt cache: expired (${cache.source})`,
     )
   }
@@ -1056,7 +1061,7 @@ export function registerDevinExtension(
   }
 
   const applySettingPatch = (
-    patch                                                                         ,
+    patch                                                                                            ,
     ctx                  ,
   )       => {
     configState.config = {
@@ -1474,6 +1479,7 @@ export function registerDevinExtension(
         'status — Show engine, CLI, models, and accounts',
         'quota — Inspect live plan quota & balance',
         'mode — Switch engine mode (ACP / proxy)',
+        'keepalive — Configure proxy prompt-cache keepalive (off / 30m / 2h / always)',
         'fusion — Manage custom Proxy Fusion presets',
         'models — List or filter exposed Devin models',
         'accounts — Manage multi-account pool & import from DSH',
@@ -1526,6 +1532,33 @@ export function registerDevinExtension(
       }
       applySettingPatch({ engineMode: target }, ctx)
       ctx.ui.notify(`Devin engine mode set to "${target === 'native' ? 'ACP' : 'proxy'}".`, 'info')
+      return
+    }
+
+    if (cmd === 'keepalive') {
+      let target = rest[0] ? asCacheKeepaliveMode(rest[0].trim().toLowerCase()) : undefined
+      if (rest[0] && target === undefined) {
+        ctx.ui.notify(`Invalid keepalive mode "${rest[0]}". Expected: ${CACHE_KEEPALIVE_MODES.join(', ')}`, 'error')
+        return
+      }
+      if (target === undefined && ctx.hasUI) {
+        const currentKa = runtime.cacheKeepalive()
+        const picked = await ctx.ui.select(`Proxy cache keepalive (current: ${currentKa})`, [
+          '30m — Renew up to 30 minutes while idle (default)',
+          '2h — Renew up to 2 hours while idle',
+          'always — Renew indefinitely while session stays idle',
+          'off — Disable automatic cache keepalive pings',
+        ])
+        if (!picked) return
+        target = asCacheKeepaliveMode(picked.split(' ')[0] )
+      }
+      if (target === undefined) {
+        ctx.ui.notify(`Current cacheKeepalive: ${runtime.cacheKeepalive()}`, 'info')
+        return
+      }
+      applySettingPatch({ cacheKeepalive: target }, ctx)
+      const engineHint = runtime.engineMode() !== 'proxy' ? ' (active when engineMode is proxy)' : ''
+      ctx.ui.notify(`Devin proxy cache keepalive set to "${target}"${engineHint}.`, 'info')
       return
     }
 
@@ -1611,11 +1644,11 @@ export function registerDevinExtension(
       return
     }
 
-    ctx.ui.notify('Unknown /devin subcommand. Available: status, quota, mode, fusion, models, accounts, refresh', 'warning')
+    ctx.ui.notify('Unknown /devin subcommand. Available: status, quota, mode, keepalive, fusion, models, accounts, refresh', 'warning')
   }
 
   pi.registerCommand('devin', {
-    description: 'Manage Devin ACP/Proxy provider (status, quota, mode, fusion, models, accounts, refresh)',
+    description: 'Manage Devin ACP/Proxy provider (status, quota, mode, keepalive, fusion, models, accounts, refresh)',
     getArgumentCompletions: (prefix) => {
       const trimmed = prefix.trimStart()
       const parts = trimmed.split(/\s+/)
@@ -1623,6 +1656,7 @@ export function registerDevinExtension(
         { value: 'status', label: 'status — Provider, engine, models, and accounts status' },
         { value: 'quota', label: 'quota — Live plan quota & balance' },
         { value: 'mode', label: 'mode — Switch acp | proxy' },
+        { value: 'keepalive', label: 'keepalive — Set off | 30m | 2h | always' },
         { value: 'fusion', label: 'fusion — Manage Proxy Fusion presets (add/list/enable/disable/remove)' },
         { value: 'models', label: 'models — List, allow, or reset models' },
         { value: 'accounts', label: 'accounts — Manage account pool' },
@@ -1635,6 +1669,9 @@ export function registerDevinExtension(
       const arg = parts[1] ?? ''
       if (sub === 'mode') {
         return ['acp', 'proxy'].filter(v => v.startsWith(arg)).map(v => ({ value: `mode ${v}`, label: v }))
+      }
+      if (sub === 'keepalive') {
+        return CACHE_KEEPALIVE_MODES.filter(v => v.startsWith(arg.toLowerCase())).map(v => ({ value: `keepalive ${v}`, label: v }))
       }
       if (sub === 'fusion') {
         const fusionCmds = ['list', 'add', 'enable', 'disable', 'remove']

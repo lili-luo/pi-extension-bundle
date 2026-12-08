@@ -12,7 +12,7 @@ import { join } from 'node:path'
                                            
 import { LlmError } from './llm-types.js'
              
-                                                                                                                  
+                                                                                                                              
                        
 import {
   AccountPool, AUTH_COOLDOWN_MS, DEFAULT_COOLDOWN_MS, SYSTEM_ACCOUNT_LABEL, TRANSIENT_COOLDOWN_MS,
@@ -28,15 +28,18 @@ import {
                                
 } from './catalog.js'
 import {
-  ENGINE_MODES, MODE_SELECTORS, PERMISSION_POLICIES, asEngineMode, current, devinModeFor, devinModeForDsh,
-                                                                                                                                 
+  CACHE_KEEPALIVE_MODES, DEFAULT_CACHE_KEEPALIVE, ENGINE_MODES, MODE_SELECTORS, PERMISSION_POLICIES,
+  asCacheKeepaliveMode, asEngineMode, cacheKeepaliveBudgetMs, current, devinModeFor, devinModeForDsh,
+                                                                                             
+                                                              
 } from './config.js'
 import { extractDshPolicy, inputBlocks, messageKey, openingPrompt,                    } from './history.js'
 import { readModelMetadata } from './model-metadata.js'
 import { labeled } from './labels.js'
 import {
-  CLI_MODEL_CONFIGS_PATH, DEFAULT_PROMPT_CACHE_TTL_MS, EXTENDED_1H_CACHE_TTL_MS, chatModelUid, createProxySession,
-  encodeChatRequest, encodeModelConfigsRequest, parseCliModelCacheTtls,                           
+  CLI_MODEL_CONFIGS_PATH, DEFAULT_PROMPT_CACHE_TTL_MS, EXTENDED_1H_CACHE_TTL_MS, buildKeepalivePingBody,
+  chatModelUid, createProxySession, encodeChatRequestDetailed, encodeModelConfigsRequest,
+  parseCliModelCacheTtls,                                                  
 } from './proxy/request.js'
 import { ProxyResponseAssembler } from './proxy/response.js'
 import {
@@ -108,16 +111,26 @@ import { KeyedMutex, delay, digest } from './util.js'
                          
                                                                    
                             
-                                                                                                       
+                                                                                                   
                                                                   
+                                                                                     
+                                              
+                                                                            
+                     
+                   
+                          
+                             
+                        
+               
  
 
-/** Live settings editable from the Web Settings card and model menu without restarting. */
+/** Live settings editable without restarting the provider. */
                                 
                       
                                             
                         
                          
+                                     
                             
                                      
                           
@@ -176,6 +189,10 @@ import { KeyedMutex, delay, digest } from './util.js'
                    
                                                   
                
+                                                                                    
+                     
+                                                                             
+                
  
 
 /** Model item surfaced to the Web Settings card and `ModelSelectionBlock`. */
@@ -266,6 +283,8 @@ import { KeyedMutex, delay, digest } from './util.js'
                        
                         
                                     
+                                    
+                                                    
                            
                                     
                        
@@ -371,6 +390,13 @@ function cooldownFor(code        )         {
   return DEFAULT_COOLDOWN_MS
 }
 
+/** Whether an upstream proxy failure indicates an image count or request-payload size rejection. */
+function isImagePayloadLimitFailure(failure            )          {
+  if (failure.status === 413) return true
+  if (failure.code !== 'CLIENT' && failure.code !== 'SERVER' && failure.code !== 'RATE_LIMIT') return false
+  return /too many images|payload[\s_-]*too[\s_-]*large|request[\s_-]*too[\s_-]*large|body[\s_-]*too[\s_-]*large|entity[\s_-]*too[\s_-]*large|image[\s_-]*limit|max[\s_-]*images|exceeds.*(?:size|limit|maximum).*image|message[\s_-]*too[\s_-]*large/i.test(failure.message)
+}
+
 /** Select the first allow-shaped option from a permission request. */
 function allowOutcome(request                      )                       {
   const allow = request.options.find(option => /^(allow|allow_once|always_allow)$/i.test(option.optionId) || /allow/i.test(option.kind))
@@ -412,12 +438,55 @@ const DEFAULT_SUBAGENT_SESSION_TTL_MS = 45_000
 const SWEEP_INTERVAL_MS = 15_000
 const LOW_MEMORY_BYTES = 1.5 * 1024 * 1024 * 1024
 const LOW_MEMORY_IDLE_TTL_MS = 60_000
+const MAX_IDLE_PROXY_SESSIONS = 256
+const MAX_IDLE_FUSION_STATES = 64
+const KEEPALIVE_SAFETY_LEAD_MS = 25_000
+const MIN_KEEPALIVE_INTERVAL_MS = 30_000
+const DEFAULT_KEEPALIVE_MIN_CONTEXT_TOKENS = 16_000
+const MAX_KEEPALIVE_SESSIONS = 2
+const KEEPALIVE_PING_TIMEOUT_MS = 20_000
+
+function availableMemoryBytes(probe               )         {
+  if (probe !== undefined) return probe()
+  // On macOS and Linux, `os.freemem()` excludes reclaimable page cache; prefer
+  // `process.availableMemory()` so healthy hosts do not drop into 60s eviction.
+  const available = typeof process.availableMemory === 'function' ? process.availableMemory() : 0
+  return available > 0 ? available : freemem()
+}
+
+                             
+                   
+                               
+               
+                       
+                  
+                  
+ 
+
+                           
+                   
+                 
+                     
+                   
+               
+                  
+                  
+                     
+                       
+               
+                                                  
+                                            
+ 
 
 /** The Devin runtime engine. */
 export class DevinRuntime {
                    conversations = new Map                      ()
-                   proxySessions = new Map                                                                                ()
+                   proxySessions = new Map                           ()
                    fusionStates = new Map                          ()
+                   keepaliveTargets = new Map                         ()
+                   keepaliveTasks = new Set               ()
+                   inFlightSeeds = new Set        ()
+                   fullMaxTokensKeepaliveModels = new Set        ()
                    sessionUsage = new Map                      ()
                    sessionLinks = new Map                           ()
           sessionLinksLoaded = false
@@ -722,6 +791,13 @@ export class DevinRuntime {
     return asEngineMode(raw) ?? 'native'
   }
 
+  /** @returns proxy prompt-cache keepalive mode (`off`, `30m`, `2h`, `always`). */
+  cacheKeepalive()                     {
+    const raw          = this.overrides.cacheKeepalive
+      ?? (this.config.cacheKeepalive === undefined ? undefined : current(this.config.cacheKeepalive))
+    return asCacheKeepaliveMode(raw) ?? DEFAULT_CACHE_KEEPALIVE
+  }
+
   /** @returns the active permission policy. */
   permissionPolicy()                   {
     return this.overrides.permissionPolicy ?? current(this.config.permissionPolicy) ?? 'ask-dsh'
@@ -841,6 +917,9 @@ export class DevinRuntime {
     }
     if (next.visibleModels !== undefined) next.visibleModels = cleanModelList(next.visibleModels)
     if (next.fusionPresets !== undefined) next.fusionPresets = normalizeFusionPresets(next.fusionPresets)
+    if (next.cacheKeepalive !== undefined) {
+      next.cacheKeepalive = asCacheKeepaliveMode(next.cacheKeepalive) ?? DEFAULT_CACHE_KEEPALIVE
+    }
     if (next.accounts !== undefined) {
       // Resolve through the layouts first so a malformed list fails before it is adopted.
       next.accounts = buildLayouts({ home: this.config.home ?? '', accounts: next.accounts, env: this.host.env() }).map(accountProfileOf)
@@ -849,6 +928,9 @@ export class DevinRuntime {
     if (next.accounts !== undefined) {
       this.syncAccounts()
       void this.refreshAccounts()
+    }
+    if ('cacheKeepalive' in next || 'engineMode' in next || 'accounts' in next) {
+      this.reconcileKeepalives()
     }
     const modelsAffected = ['displayName', 'modelDisplayNames', 'contextWindow', 'visibleModels', 'accounts', 'engineMode', 'fusionPresets'].some(key => key in next)
     if (modelsAffected && !this.disposed) this.host.onModelsChanged()
@@ -926,6 +1008,14 @@ export class DevinRuntime {
     let count = 0
     for (const conv of this.conversations.values()) {
       if (conv.accountId === accountId && conv.sessionId !== undefined) count++
+    }
+    return count
+  }
+
+          liveProxySessionsOf(accountId        )         {
+    let count = 0
+    for (const entry of this.proxySessions.values()) {
+      if (entry.accountId === accountId) count++
     }
     return count
   }
@@ -1604,11 +1694,15 @@ export class DevinRuntime {
     telemetry                            ,
     session                      ,
   )                          {
-    const resolvedSession = session === undefined ? (this.usage(sessionId) ?? null) : session
+    const liveUsage = this.sessionUsage.get(sessionId)
+    const resolvedSession = session === undefined ? (liveUsage ?? null) : session
+    const ka = (resolvedSession !== null && resolvedSession === liveUsage) ? this.keepaliveTargets.get(sessionId) : undefined
     const sessionMs = resolvedSession?.updatedAt ? Date.parse(resolvedSession.updatedAt) : NaN
     const dbMs = telemetry?.lastCallAtMs ?? 0
     const lastMs = resolvedSession?.mode === 'proxy'
-      ? (Number.isFinite(sessionMs) && sessionMs > 0 ? sessionMs : dbMs)
+      ? (ka !== undefined && ka.lastTouchAtMs > 0
+        ? ka.lastTouchAtMs
+        : (Number.isFinite(sessionMs) && sessionMs > 0 ? sessionMs : dbMs))
       : Math.max(dbMs, Number.isFinite(sessionMs) && sessionMs > 0 ? sessionMs : 0)
     if (lastMs <= 0) return null
     const model = resolvedSession?.fusion?.leadModel ?? resolvedSession?.model ?? ''
@@ -1619,6 +1713,8 @@ export class DevinRuntime {
       updatedAt: new Date(lastMs).toISOString(),
       source,
       model,
+      ...ka !== undefined && (ka.timer !== undefined || ka.inFlightAbort !== undefined) ? { keepalive: true } : {},
+      ...ka !== undefined && ka.pings > 0 ? { pings: ka.pings } : {},
     }
   }
 
@@ -1764,6 +1860,8 @@ export class DevinRuntime {
       auth,
       engineMode,
       engineModes: ENGINE_MODES,
+      cacheKeepalive: this.cacheKeepalive(),
+      cacheKeepaliveModes: CACHE_KEEPALIVE_MODES,
       defaultMode: this.defaultMode(),
       permissionPolicy: this.permissionPolicy(),
       contextWindow: this.contextWindowFor(),
@@ -1824,7 +1922,14 @@ export class DevinRuntime {
     return `${purpose}:${typeof options.sessionId === 'string' && options.sessionId.length > 0 ? options.sessionId : digest(options.messages)}`
   }
 
-          recordSessionUsage(sessionId                    , accountId        , model        , mode        , usage            )       {
+          recordSessionUsage(
+    sessionId                    ,
+    accountId        ,
+    model        ,
+    mode        ,
+    usage            ,
+    touchedAtMs = Date.now(),
+  )       {
     const slot = this.slots.get(accountId)
     const turnTotal = usage.totalTokens ?? ((usage.inputTokens ?? 0) + (usage.outputTokens ?? 0))
     if (slot !== undefined) {
@@ -1849,7 +1954,7 @@ export class DevinRuntime {
       ...prev?.billedTokens === undefined ? {} : { billedTokens: prev.billedTokens },
       ...prev?.internalCalls === undefined ? {} : { internalCalls: prev.internalCalls },
       turns: (prev?.turns ?? 0) + 1,
-      updatedAt: new Date().toISOString(),
+      updatedAt: new Date(touchedAtMs).toISOString(),
     })
   }
 
@@ -1860,6 +1965,7 @@ export class DevinRuntime {
     role                     ,
     usage                        ,
     incrementTurn         ,
+    touchedAtMs = Date.now(),
   )       {
     const u = usage ?? { inputTokens: 0, outputTokens: 0, totalTokens: 0 }
     const slot = this.slots.get(accountId)
@@ -1921,7 +2027,7 @@ export class DevinRuntime {
       billedTokens: nextBilled,
       internalCalls: nextCalls,
       turns: (prev?.turns ?? 0) + (incrementTurn ? 1 : 0),
-      updatedAt: new Date().toISOString(),
+      updatedAt: new Date(touchedAtMs).toISOString(),
       fusion: nextFusion,
     })
   }
@@ -1983,15 +2089,53 @@ export class DevinRuntime {
    * @param options - the generation request.
    * @param model - resolved option value.
    */
-          proxySessionFor(key        , accountId        )                       {
+          proxyEntryFor(
+    key        ,
+    accountId        ,
+    model        ,
+    fixedSession                       ,
+  )                    {
     const existing = this.proxySessions.get(key)
-    if (existing !== undefined && existing.accountId === accountId) {
+    if (
+      existing !== undefined
+      && existing.accountId === accountId
+      && (fixedSession === undefined || existing.session === fixedSession)
+    ) {
+      existing.model = model
       existing.lastUsed = Date.now()
-      return existing.session
+      return existing
     }
-    const session = createProxySession()
-    this.proxySessions.set(key, { accountId, session, lastUsed: Date.now() })
-    return session
+    const entry                    = {
+      accountId,
+      session: fixedSession ?? createProxySession(),
+      model,
+      evictedImages: existing?.evictedImages ?? 0,
+      inFlight: 0,
+      lastUsed: Date.now(),
+    }
+    this.proxySessions.set(key, entry)
+    return entry
+  }
+
+          dropIdleProxySession(key        )       {
+    const entry = this.proxySessions.get(key)
+    if (
+      entry !== undefined
+      && entry.inFlight === 0
+      && !this.conversationLocks.isLocked(key)
+      && !this.isKeepaliveSeedActive(key)
+    ) {
+      this.proxySessions.delete(key)
+    }
+  }
+
+          proxyImageBudget()                   {
+    const budget                   = {}
+    if (this.config.proxyMaxImages !== undefined) budget.maxImages = this.config.proxyMaxImages
+    if (this.config.proxyMaxImageBytes !== undefined) budget.maxBytes = this.config.proxyMaxImageBytes
+    if (this.config.proxyImageOffloadCountQuantum !== undefined) budget.countQuantum = this.config.proxyImageOffloadCountQuantum
+    if (this.config.proxyImageOffloadByteQuantum !== undefined) budget.byteQuantum = this.config.proxyImageOffloadByteQuantum
+    return budget
   }
 
   ;       async *streamProxyCall(params   
@@ -2017,115 +2161,179 @@ export class DevinRuntime {
                               
                                  
                               
+                           
+                    
+                             
      {
+    this.pauseKeepalivesForSeed(params.sessionSeed)
+    this.inFlightSeeds.add(params.sessionSeed)
     const tried = new Set        ()
     const failures           = []
     const eligibility = this.catalog.resolve(params.eligibilityModel)
-    for (;;) {
-      const layout = this.pool.choose(
-        params.preferredAccountId,
-        candidate => !tried.has(candidate.id) && this.eligible(candidate, eligibility),
-        () => 0,
-      )
-      if (layout === undefined) throw this.noAccountError(eligibility, failures)
-      tried.add(layout.id)
-      const slot = this.slotOf(layout.id)
-      const credential = slot.credential
-      if (credential === undefined) {
-        failures.push(`${this.labelOf(slot)}：未登录`)
-        continue
-      }
-      const version = this.preflight?.shortVersion
-      const proxySession = params.fixedSession ?? this.proxySessionFor(params.sessionSeed, layout.id)
-      const reqOptions                  = {
-        ...params.baseOptions,
-        model: params.model,
-        messages: [...params.messages],
-        ...params.system !== undefined ? { system: params.system } : {},
-        ...params.tools !== undefined ? { tools: [...params.tools] } : {},
-      }
-      const body = await encodeChatRequest({
-        apiKey: credential.apiKey,
-        version: version !== undefined && version !== 'unknown' ? version : '',
-        platform: process.platform === 'win32' ? 'windows' : process.platform,
-        modelUid: this.proxyModelUid(params.model, params.effort),
-        session: proxySession,
-        options: reqOptions,
-        resolveImage: this.safeResolveImage(),
-      })
-      const assembler = new ProxyResponseAssembler()
-      const reasoningParts           = []
-      const textParts           = []
-      const toolCalls                  = []
-      let turnUsage                        
-      let finishReason               = { kind: 'stop' }
-      let yielded = false
-      let switchAccount = false
-      const signal = params.baseOptions.signal ?? new AbortController().signal
-      const fetchImpl = this.host.fetchProxy
-
-      const emitChunk = function* (chunk             )                         {
-        switch (chunk.type) {
-          case 'block-start': {
-            const allow = (chunk.blockType === 'text' && params.streamText)
-              || (chunk.blockType === 'reasoning' && params.streamReasoning)
-              || (chunk.blockType === 'tool-call' && params.streamToolCalls)
-            if (allow) yield params.mapper ? params.mapper.remap(chunk) : chunk
-            return
-          }
-          case 'text-delta':
-            textParts.push(chunk.text)
-            if (params.streamText) yield params.mapper ? params.mapper.remap(chunk) : chunk
-            return
-          case 'reasoning-delta':
-            reasoningParts.push(chunk.text)
-            if (params.streamReasoning) yield params.mapper ? params.mapper.remap(chunk) : chunk
-            return
-          case 'tool-call-delta':
-            if (params.streamToolCalls) yield params.mapper ? params.mapper.remap(chunk) : chunk
-            return
-          case 'block-end': {
-            if (chunk.block.type === 'tool-call') {
-              toolCalls.push(chunk.block)
-              if (params.streamToolCalls) yield params.mapper ? params.mapper.remap(chunk) : chunk
-            } else if (chunk.block.type === 'text') {
-              if (params.streamText) yield params.mapper ? params.mapper.remap(chunk) : chunk
-            } else if (chunk.block.type === 'reasoning') {
-              if (params.streamReasoning) yield params.mapper ? params.mapper.remap(chunk) : chunk
-            }
-            return
-          }
-          case 'usage':
-            turnUsage = chunk.usage
-            if (!params.deferTerminal) yield chunk
-            return
-          case 'finish':
-            finishReason = chunk.reason
-            if (!params.deferTerminal) yield chunk
-            return
+    const hasSessionId = typeof params.baseOptions.sessionId === 'string' && params.baseOptions.sessionId.length > 0
+    const isEphemeral = (params.baseOptions.purpose ?? 'main') !== 'main' || !hasSessionId
+    const stickyAccountId = params.preferredAccountId ?? this.proxySessions.get(params.sessionSeed)?.accountId
+    const modelUid = this.proxyModelUid(params.model, params.effort)
+    try {
+      for (;;) {
+        const layout = this.pool.choose(
+          stickyAccountId,
+          candidate => !tried.has(candidate.id) && this.eligible(candidate, eligibility),
+          id => this.liveProxySessionsOf(id),
+        )
+        if (layout === undefined) throw this.noAccountError(eligibility, failures)
+        tried.add(layout.id)
+        const slot = this.slotOf(layout.id)
+        const credential = slot.credential
+        if (credential === undefined) {
+          failures.push(`${this.labelOf(slot)}：未登录`)
+          continue
         }
-      }
+        const version = this.preflight?.shortVersion
+        const proxyEntry = this.proxyEntryFor(params.sessionSeed, layout.id, params.model, params.fixedSession)
+        const proxySession = proxyEntry.session
+        proxyEntry.inFlight += 1
+        proxyEntry.lastUsed = Date.now()
+        let switchAccount = false
+        try {
+          const reqOptions                  = {
+            ...params.baseOptions,
+            model: params.model,
+            messages: [...params.messages],
+            ...params.system !== undefined ? { system: params.system } : {},
+            ...params.tools !== undefined ? { tools: [...params.tools] } : {},
+          }
+          for (let imageEvictAttempt = 0; ; imageEvictAttempt += 1) {
+            const { body, retainedImages, evictedImages } = await encodeChatRequestDetailed({
+              apiKey: credential.apiKey,
+              version: version !== undefined && version !== 'unknown' ? version : '',
+              platform: process.platform === 'win32' ? 'windows' : process.platform,
+              modelUid,
+              session: proxySession,
+              imageBudget: { ...this.proxyImageBudget(), minEvictedImages: proxyEntry.evictedImages },
+              options: reqOptions,
+              resolveImage: this.safeResolveImage(),
+            })
+            proxyEntry.evictedImages = Math.max(proxyEntry.evictedImages, evictedImages)
 
-      try {
-        for await (const event of streamChat({
-          endpoint: credential.apiServerUrl,
-          apiKey: credential.apiKey,
-          body,
-          signal,
-          ...fetchImpl !== undefined ? { fetchImpl } : {},
-        })) {
-          if (event.type === 'failure') {
-            if (!yielded && SWITCHABLE.has(event.failure.code)) {
-              this.pool.exhaust(layout.id, Date.now() + cooldownFor(event.failure.code), event.failure.message, event.failure.code)
-              slot.error = event.failure.message
-              failures.push(`${this.labelOf(slot)}：${event.failure.message}`)
-              this.host.log.warn(`devin-acp: proxy account ${layout.id} failed before output (${event.failure.code}); trying another account`)
-              switchAccount = true
-              break
+            const assembler = new ProxyResponseAssembler()
+            const reasoningParts           = []
+            const textParts           = []
+            const toolCalls                  = []
+            let turnUsage                        
+            let finishReason               = { kind: 'stop' }
+            let yielded = false
+            let retryImageEvict = false
+            const signal = params.baseOptions.signal ?? new AbortController().signal
+            const fetchImpl = this.host.fetchProxy
+            const requestStartedAtMs = Date.now()
+            let firstResponseAtMs                    
+
+            const emitChunk = function* (chunk             )                         {
+              switch (chunk.type) {
+                case 'block-start': {
+                  const allow = (chunk.blockType === 'text' && params.streamText)
+                    || (chunk.blockType === 'reasoning' && params.streamReasoning)
+                    || (chunk.blockType === 'tool-call' && params.streamToolCalls)
+                  if (allow) yield params.mapper ? params.mapper.remap(chunk) : chunk
+                  return
+                }
+                case 'text-delta':
+                  textParts.push(chunk.text)
+                  if (params.streamText) yield params.mapper ? params.mapper.remap(chunk) : chunk
+                  return
+                case 'reasoning-delta':
+                  reasoningParts.push(chunk.text)
+                  if (params.streamReasoning) yield params.mapper ? params.mapper.remap(chunk) : chunk
+                  return
+                case 'tool-call-delta':
+                  if (params.streamToolCalls) yield params.mapper ? params.mapper.remap(chunk) : chunk
+                  return
+                case 'block-end': {
+                  if (chunk.block.type === 'tool-call') {
+                    toolCalls.push(chunk.block)
+                    if (params.streamToolCalls) yield params.mapper ? params.mapper.remap(chunk) : chunk
+                  } else if (chunk.block.type === 'text') {
+                    if (params.streamText) yield params.mapper ? params.mapper.remap(chunk) : chunk
+                  } else if (chunk.block.type === 'reasoning') {
+                    if (params.streamReasoning) yield params.mapper ? params.mapper.remap(chunk) : chunk
+                  }
+                  return
+                }
+                case 'usage':
+                  turnUsage = chunk.usage
+                  if (!params.deferTerminal) yield chunk
+                  return
+                case 'finish':
+                  finishReason = chunk.reason
+                  if (!params.deferTerminal) yield chunk
+                  return
+              }
             }
-            for (const chunk of assembler.finish({ kind: 'error', failure: event.failure })) {
+
+            try {
+              for await (const event of streamChat({
+                endpoint: credential.apiServerUrl,
+                apiKey: credential.apiKey,
+                body,
+                signal,
+                ...fetchImpl !== undefined ? { fetchImpl } : {},
+              })) {
+                if (event.type === 'failure') {
+                  if (!yielded && retainedImages > 0 && imageEvictAttempt < 4 && isImagePayloadLimitFailure(event.failure)) {
+                    const stepEvict = Math.min(retainedImages, Math.max(1, Math.ceil(retainedImages / 2)))
+                    proxyEntry.evictedImages += stepEvict
+                    retryImageEvict = true
+                    break
+                  }
+                  if (!yielded && SWITCHABLE.has(event.failure.code)) {
+                    this.pool.exhaust(layout.id, Date.now() + cooldownFor(event.failure.code), event.failure.message, event.failure.code)
+                    slot.error = event.failure.message
+                    failures.push(`${this.labelOf(slot)}：${event.failure.message}`)
+                    this.host.log.warn(`devin-acp: proxy account ${layout.id} failed before output (${event.failure.code}); trying another account`)
+                    switchAccount = true
+                    break
+                  }
+                  for (const chunk of assembler.finish({ kind: 'error', failure: event.failure })) {
+                    yield* emitChunk(chunk)
+                  }
+                  return {
+                    accountId: layout.id,
+                    reasoning: reasoningParts.join(''),
+                    text: textParts.join(''),
+                    toolCalls,
+                    usage: turnUsage,
+                    finishReason,
+                    requestBody: body,
+                    modelUid,
+                    firstResponseAtMs: firstResponseAtMs ?? requestStartedAtMs,
+                  }
+                }
+                firstResponseAtMs ??= Date.now()
+                for (const chunk of assembler.push(event.delta)) {
+                  if (
+                    chunk.type === 'text-delta' || chunk.type === 'reasoning-delta'
+                    || (chunk.type === 'block-end' && chunk.block.type === 'tool-call')
+                  ) yielded = true
+                  yield* emitChunk(chunk)
+                }
+              }
+            } catch (error) {
+              const failure = classifyError(error)
+              if (!yielded && SWITCHABLE.has(failure.code)) {
+                this.pool.exhaust(layout.id, Date.now() + cooldownFor(failure.code), failure.message, failure.code)
+                failures.push(`${this.labelOf(slot)}：${failure.message}`)
+                switchAccount = true
+              } else {
+                throw new LlmError(failure.message, failure.code, failure)
+              }
+            }
+            if (retryImageEvict) continue
+            if (switchAccount) break
+            for (const chunk of assembler.finish()) {
               yield* emitChunk(chunk)
             }
+            this.pool.touch(layout.id)
             return {
               accountId: layout.id,
               reasoning: reasoningParts.join(''),
@@ -2133,38 +2341,23 @@ export class DevinRuntime {
               toolCalls,
               usage: turnUsage,
               finishReason,
+              requestBody: body,
+              modelUid,
+              firstResponseAtMs: firstResponseAtMs ?? requestStartedAtMs,
             }
           }
-          for (const chunk of assembler.push(event.delta)) {
-            if (
-              chunk.type === 'text-delta' || chunk.type === 'reasoning-delta'
-              || (chunk.type === 'block-end' && chunk.block.type === 'tool-call')
-            ) yielded = true
-            yield* emitChunk(chunk)
+          // `switchAccount` is the only break path out of the inner loop.
+          continue
+        } finally {
+          proxyEntry.inFlight = Math.max(0, proxyEntry.inFlight - 1)
+          proxyEntry.lastUsed = Date.now()
+          if (isEphemeral && proxyEntry.inFlight === 0 && this.proxySessions.get(params.sessionSeed) === proxyEntry) {
+            this.proxySessions.delete(params.sessionSeed)
           }
         }
-      } catch (error) {
-        const failure = classifyError(error)
-        if (!yielded && SWITCHABLE.has(failure.code)) {
-          this.pool.exhaust(layout.id, Date.now() + cooldownFor(failure.code), failure.message, failure.code)
-          failures.push(`${this.labelOf(slot)}：${failure.message}`)
-          continue
-        }
-        throw new LlmError(failure.message, failure.code, failure)
       }
-      if (switchAccount) continue
-      for (const chunk of assembler.finish()) {
-        yield* emitChunk(chunk)
-      }
-      this.pool.touch(layout.id)
-      return {
-        accountId: layout.id,
-        reasoning: reasoningParts.join(''),
-        text: textParts.join(''),
-        toolCalls,
-        usage: turnUsage,
-        finishReason,
-      }
+    } finally {
+      this.inFlightSeeds.delete(params.sessionSeed)
     }
   }
 
@@ -2172,9 +2365,11 @@ export class DevinRuntime {
     const convKey = this.conversationKey(options)
     let state = this.fusionStates.get(convKey)
     if (state === undefined || state.specId !== spec.id) {
+      this.dropIdleProxySession(`${convKey}:sidekick`)
       state = createProxyFusionState(spec.id)
       this.fusionStates.set(convKey, state)
     }
+    state.inFlight = (state.inFlight ?? 0) + 1
     state.lastUsed = Date.now()
 
     const mapper = new BlockIndexMapper()
@@ -2183,213 +2378,264 @@ export class DevinRuntime {
     let countedHostTurn = false
     let lastAccountId                    
     let handoffs = 0
+    let latestLeadKeepalive   
+                       
+                     
+                         
+                       
+                   
+                      
+                      
+                               
+                           
+                 
+    const armCapturedLead = ()       => {
+      if (latestLeadKeepalive !== undefined && this.host.isSubagentSession?.(latestLeadKeepalive.sessionId) !== true) {
+        this.armKeepalive(latestLeadKeepalive)
+      }
+    }
 
-    while (handoffs <= MAX_INTERNAL_HANDOFFS_PER_STEP) {
-      if (state.phase === 'sidekick' && state.activeSidekick !== undefined) {
-        const active = state.activeSidekick
-        if (handoffs === 0) {
-          const matchedTools = extractMatchingToolResults(options.messages, active.pendingToolCallIds)
-          if (matchedTools === undefined) {
+    try {
+      while (handoffs <= MAX_INTERNAL_HANDOFFS_PER_STEP) {
+        if (state.phase === 'sidekick' && state.activeSidekick !== undefined) {
+          const active = state.activeSidekick
+          if (handoffs === 0) {
+            const matchedTools = extractMatchingToolResults(options.messages, active.pendingToolCallIds)
+            if (matchedTools === undefined) {
+              state.activeSidekick = undefined
+              this.dropIdleProxySession(`${convKey}:sidekick`)
+              state.phase = 'lead'
+              state.leadMessages = []
+              state.pendingLeadToolCallIds = []
+              continue
+            }
+            active.messages.push(...matchedTools)
+            active.pendingToolCallIds = []
+          }
+
+          const atStepLimit = spec.maxSidekickSteps > 0 && active.steps >= spec.maxSidekickSteps
+          if (atStepLimit) {
+            active.messages.push(fusionUserMessage('Sidekick step limit reached. Do not invoke any tools; return a concise summary of findings, edits, and remaining checks for the Lead model now.'))
+          }
+
+          let callResult   
+                             
+                             
+                        
+                                      
+                                         
+                                      
+                                   
+                            
+                                     
+                       
+          let sidekickFailed                    
+
+          try {
+            mapper.beginCall()
+            callResult = yield* this.streamProxyCall({
+              baseOptions: options,
+              model: spec.sidekickModel,
+              effort: spec.sidekickEffort,
+              eligibilityModel: spec.custom ? spec.sidekickModel : spec.id,
+              messages: active.messages,
+              system: buildSidekickSystemPrompt(options.system, spec),
+              tools: atStepLimit ? [] : hostTools,
+              sessionSeed: `${convKey}:sidekick`,
+              fixedSession: active.session,
+              ...lastAccountId !== undefined ? { preferredAccountId: lastAccountId } : {},
+              streamText: false,
+              streamReasoning: true,
+              streamToolCalls: false,
+              deferTerminal: true,
+              mapper,
+            })
+            lastAccountId = callResult.accountId
+            this.recordFusionUsage(options.sessionId, callResult.accountId, spec, 'sidekick', callResult.usage, !countedHostTurn)
+            countedHostTurn = true
+            mergedUsage = mergeTokenUsage(mergedUsage, callResult.usage)
+            if (callResult.finishReason.kind === 'aborted' || options.signal?.aborted) {
+              if (mergedUsage !== undefined) yield { type: 'usage', usage: mergedUsage }
+              yield { type: 'finish', reason: callResult.finishReason }
+              return
+            }
+            if (callResult.finishReason.kind === 'error') {
+              sidekickFailed = callResult.finishReason.failure.message
+            }
+          } catch (error) {
+            const failure = classifyError(error)
+            if (options.signal?.aborted || failure.code === 'CLIENT_ABORT' || failure.code === 'ABORTED') throw error
+            sidekickFailed = failure.message
+          }
+
+          if (sidekickFailed !== undefined || callResult === undefined) {
+            for (const chunk of mapper.emitReasoningNote(`[Fusion ← ${spec.sidekickModel} 异常，转交主模型处理: ${sidekickFailed ?? 'unknown'}]\n`)) yield chunk
+            state.leadMessages.push(fusionToolResultMessage(
+              active.leadCallId,
+              `Sidekick execution failed (${sidekickFailed ?? 'unknown error'}). Continue or handle directly in the Lead context.`,
+              true,
+            ))
             state.activeSidekick = undefined
+            this.dropIdleProxySession(`${convKey}:sidekick`)
             state.phase = 'lead'
-            state.leadMessages = []
-            state.pendingLeadToolCallIds = []
+            handoffs += 1
             continue
           }
-          active.messages.push(...matchedTools)
-          active.pendingToolCallIds = []
-        }
 
-        const atStepLimit = spec.maxSidekickSteps > 0 && active.steps >= spec.maxSidekickSteps
-        if (atStepLimit) {
-          active.messages.push(fusionUserMessage('Sidekick step limit reached. Do not invoke any tools; return a concise summary of findings, edits, and remaining checks for the Lead model now.'))
-        }
-
-        let callResult   
-                           
-                           
-                      
-                                    
-                                       
-                                    
-                     
-        let sidekickFailed                    
-
-        try {
-          mapper.beginCall()
-          callResult = yield* this.streamProxyCall({
-            baseOptions: options,
-            model: spec.sidekickModel,
-            effort: spec.sidekickEffort,
-            eligibilityModel: spec.custom ? spec.sidekickModel : spec.id,
-            messages: active.messages,
-            system: buildSidekickSystemPrompt(options.system, spec),
-            tools: atStepLimit ? [] : hostTools,
-            sessionSeed: `${convKey}:sidekick`,
-            fixedSession: active.session,
-            ...lastAccountId !== undefined ? { preferredAccountId: lastAccountId } : {},
-            streamText: false,
-            streamReasoning: true,
-            streamToolCalls: false,
-            deferTerminal: true,
-            mapper,
-          })
-          lastAccountId = callResult.accountId
-          this.recordFusionUsage(options.sessionId, callResult.accountId, spec, 'sidekick', callResult.usage, !countedHostTurn)
-          countedHostTurn = true
-          mergedUsage = mergeTokenUsage(mergedUsage, callResult.usage)
-          if (callResult.finishReason.kind === 'aborted' || options.signal?.aborted) {
+          if (callResult.toolCalls.length > 0 && !atStepLimit) {
+            const assistantContent                 = []
+            if (callResult.reasoning.length > 0) assistantContent.push({ type: 'reasoning', text: callResult.reasoning })
+            if (callResult.text.length > 0) {
+              assistantContent.push({ type: 'text', text: callResult.text })
+              const textIdx = mapper.allocate()
+              yield { type: 'block-start', index: textIdx, blockType: 'text' }
+              yield { type: 'text-delta', index: textIdx, text: callResult.text }
+              yield { type: 'block-end', index: textIdx, block: { type: 'text', text: callResult.text } }
+            }
+            assistantContent.push(...callResult.toolCalls)
+            active.messages.push(fusionAssistantMessage(options.provider, spec.sidekickModel, assistantContent))
+            for (const call of callResult.toolCalls) {
+              for (const chunk of mapper.emitToolCall(call)) yield chunk
+            }
+            active.pendingToolCallIds = callResult.toolCalls.map(c => String(c.id))
+            active.steps += 1
+            state.lastUsed = Date.now()
+            armCapturedLead()
             if (mergedUsage !== undefined) yield { type: 'usage', usage: mergedUsage }
-            yield { type: 'finish', reason: callResult.finishReason }
+            yield { type: 'finish', reason: { kind: 'tool-calls' } }
             return
           }
-          if (callResult.finishReason.kind === 'error') {
-            sidekickFailed = callResult.finishReason.failure.message
-          }
-        } catch (error) {
-          const failure = classifyError(error)
-          if (options.signal?.aborted || failure.code === 'CLIENT_ABORT' || failure.code === 'ABORTED') throw error
-          sidekickFailed = failure.message
-        }
 
-        if (sidekickFailed !== undefined || callResult === undefined) {
-          for (const chunk of mapper.emitReasoningNote(`[Fusion ← ${spec.sidekickModel} 异常，转交主模型处理: ${sidekickFailed ?? 'unknown'}]\n`)) yield chunk
-          state.leadMessages.push(fusionToolResultMessage(
-            active.leadCallId,
-            `Sidekick execution failed (${sidekickFailed ?? 'unknown error'}). Continue or handle directly in the Lead context.`,
-            true,
-          ))
+          const totalSteps = active.steps + 1
+          for (const chunk of mapper.emitReasoningNote(`[Fusion ← ${spec.sidekickModel} 已完成 (${String(totalSteps)} 步)，返回主模型验收]\n`)) yield chunk
+          const summary = callResult.text.trim()
+            || (atStepLimit ? '(Sidekick reached the step limit without producing a final summary.)' : '(Sidekick completed without summary.)')
+          state.leadMessages.push(fusionToolResultMessage(active.leadCallId, summary, false))
           state.activeSidekick = undefined
+          this.dropIdleProxySession(`${convKey}:sidekick`)
           state.phase = 'lead'
+          state.lastUsed = Date.now()
           handoffs += 1
           continue
         }
 
-        if (callResult.toolCalls.length > 0 && !atStepLimit) {
-          const assistantContent                 = []
-          if (callResult.reasoning.length > 0) assistantContent.push({ type: 'reasoning', text: callResult.reasoning })
-          if (callResult.text.length > 0) {
-            assistantContent.push({ type: 'text', text: callResult.text })
-            const textIdx = mapper.allocate()
-            yield { type: 'block-start', index: textIdx, blockType: 'text' }
-            yield { type: 'text-delta', index: textIdx, text: callResult.text }
-            yield { type: 'block-end', index: textIdx, block: { type: 'text', text: callResult.text } }
+        if (handoffs === 0) syncLeadMessages(state, options.messages)
+        const canDelegate = handoffs < MAX_INTERNAL_HANDOFFS_PER_STEP && hostTools.length > 0
+        const leadTools = canDelegate ? [...hostTools, FUSION_SIDEKICK_TOOL] : hostTools
+
+        mapper.beginCall()
+        const callResult = yield* this.streamProxyCall({
+          baseOptions: options,
+          model: spec.leadModel,
+          effort: spec.leadEffort ?? options.reasoningEffort,
+          eligibilityModel: spec.custom ? spec.leadModel : spec.id,
+          messages: state.leadMessages,
+          system: canDelegate ? buildLeadSystemPrompt(options.system, spec) : options.system,
+          tools: leadTools,
+          sessionSeed: `${convKey}:lead`,
+          ...lastAccountId !== undefined ? { preferredAccountId: lastAccountId } : {},
+          streamText: true,
+          streamReasoning: true,
+          streamToolCalls: false,
+          deferTerminal: true,
+          mapper,
+        })
+        lastAccountId = callResult.accountId
+        this.recordFusionUsage(options.sessionId, callResult.accountId, spec, 'lead', callResult.usage, !countedHostTurn, callResult.firstResponseAtMs)
+        countedHostTurn = true
+        mergedUsage = mergeTokenUsage(mergedUsage, callResult.usage)
+
+        if (callResult.finishReason.kind === 'error' || callResult.finishReason.kind === 'aborted') {
+          if (typeof options.sessionId === 'string' && options.sessionId.length > 0) {
+            this.stopKeepalive(options.sessionId)
           }
-          assistantContent.push(...callResult.toolCalls)
-          active.messages.push(fusionAssistantMessage(options.provider, spec.sidekickModel, assistantContent))
-          for (const call of callResult.toolCalls) {
-            for (const chunk of mapper.emitToolCall(call)) yield chunk
-          }
-          active.pendingToolCallIds = callResult.toolCalls.map(c => String(c.id))
-          active.steps += 1
-          state.lastUsed = Date.now()
           if (mergedUsage !== undefined) yield { type: 'usage', usage: mergedUsage }
-          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+          yield { type: 'finish', reason: callResult.finishReason }
           return
         }
 
-        const totalSteps = active.steps + 1
-        for (const chunk of mapper.emitReasoningNote(`[Fusion ← ${spec.sidekickModel} 已完成 (${String(totalSteps)} 步)，返回主模型验收]\n`)) yield chunk
-        const summary = callResult.text.trim()
-          || (atStepLimit ? '(Sidekick reached the step limit without producing a final summary.)' : '(Sidekick completed without summary.)')
-        state.leadMessages.push(fusionToolResultMessage(active.leadCallId, summary, false))
-        state.activeSidekick = undefined
-        state.phase = 'lead'
+        if (typeof options.sessionId === 'string' && options.sessionId.length > 0) {
+          const leadPromptTokens = ((callResult.usage?.inputTokens ?? 0) + (callResult.usage?.cacheReadTokens ?? 0) + (callResult.usage?.cacheWriteTokens ?? 0))
+            || (this.sessionUsage.get(options.sessionId)?.contextTokens ?? 0)
+          latestLeadKeepalive = {
+            sessionId: options.sessionId,
+            convKey,
+            sessionSeed: `${convKey}:lead`,
+            accountId: callResult.accountId,
+            model: spec.leadModel,
+            modelUid: callResult.modelUid,
+            body: callResult.requestBody,
+            firstResponseAtMs: callResult.firstResponseAtMs,
+            contextTokens: leadPromptTokens,
+          }
+        }
+
+        const sidekickCall = canDelegate
+          ? callResult.toolCalls.find(call => call.name === FUSION_SIDEKICK_TOOL_NAME)
+          : undefined
+        if (sidekickCall !== undefined) {
+          const assistantContent                 = []
+          if (callResult.reasoning.length > 0) assistantContent.push({ type: 'reasoning', text: callResult.reasoning })
+          if (callResult.text.length > 0) assistantContent.push({ type: 'text', text: callResult.text })
+          assistantContent.push(...callResult.toolCalls)
+          state.leadMessages.push(fusionAssistantMessage(options.provider, spec.leadModel, assistantContent))
+          for (const extraCall of callResult.toolCalls) {
+            if (extraCall.id === sidekickCall.id) continue
+            state.leadMessages.push(fusionToolResultMessage(
+              extraCall.id,
+              `Deferred while ${FUSION_SIDEKICK_TOOL_NAME} executes; re-issue after Sidekick finishes if still needed.`,
+              false,
+            ))
+          }
+          const parsed = parseSidekickArgs(sidekickCall.arguments)
+          const note = `[Fusion → ${spec.sidekickModel}] ${parsed.task.replace(/\s+/g, ' ').slice(0, 160)}\n`
+          for (const chunk of mapper.emitReasoningNote(note)) yield chunk
+          const systemMessages = options.messages.filter(m => m.role === 'system')
+          state.activeSidekick = {
+            leadCallId: sidekickCall.id,
+            task: parsed.task,
+            messages: [...systemMessages, fusionUserMessage(formatSidekickBrief(parsed.task, parsed.context))],
+            pendingToolCallIds: [],
+            steps: 0,
+            session: createProxySession(),
+          }
+          state.phase = 'sidekick'
+          state.lastUsed = Date.now()
+          handoffs += 1
+          continue
+        }
+
+        const regularCalls = callResult.toolCalls.filter(call => call.name !== FUSION_SIDEKICK_TOOL_NAME)
+        for (const call of regularCalls) {
+          for (const chunk of mapper.emitToolCall(call)) yield chunk
+        }
+        if (callResult.reasoning.length > 0 || callResult.text.length > 0 || regularCalls.length > 0) {
+          const assistantContent                 = []
+          if (callResult.reasoning.length > 0) assistantContent.push({ type: 'reasoning', text: callResult.reasoning })
+          if (callResult.text.length > 0) assistantContent.push({ type: 'text', text: callResult.text })
+          assistantContent.push(...regularCalls)
+          state.leadMessages.push(fusionAssistantMessage(options.provider, spec.leadModel, assistantContent))
+        }
+        state.pendingLeadToolCallIds = regularCalls.map(call => String(call.id))
         state.lastUsed = Date.now()
-        handoffs += 1
-        continue
-      }
-
-      if (handoffs === 0) syncLeadMessages(state, options.messages)
-      const canDelegate = handoffs < MAX_INTERNAL_HANDOFFS_PER_STEP && hostTools.length > 0
-      const leadTools = canDelegate ? [...hostTools, FUSION_SIDEKICK_TOOL] : hostTools
-
-      mapper.beginCall()
-      const callResult = yield* this.streamProxyCall({
-        baseOptions: options,
-        model: spec.leadModel,
-        effort: spec.leadEffort ?? options.reasoningEffort,
-        eligibilityModel: spec.custom ? spec.leadModel : spec.id,
-        messages: state.leadMessages,
-        system: canDelegate ? buildLeadSystemPrompt(options.system, spec) : options.system,
-        tools: leadTools,
-        sessionSeed: `${convKey}:lead`,
-        ...lastAccountId !== undefined ? { preferredAccountId: lastAccountId } : {},
-        streamText: true,
-        streamReasoning: true,
-        streamToolCalls: false,
-        deferTerminal: true,
-        mapper,
-      })
-      lastAccountId = callResult.accountId
-      this.recordFusionUsage(options.sessionId, callResult.accountId, spec, 'lead', callResult.usage, !countedHostTurn)
-      countedHostTurn = true
-      mergedUsage = mergeTokenUsage(mergedUsage, callResult.usage)
-
-      if (callResult.finishReason.kind === 'error' || callResult.finishReason.kind === 'aborted') {
+        armCapturedLead()
         if (mergedUsage !== undefined) yield { type: 'usage', usage: mergedUsage }
-        yield { type: 'finish', reason: callResult.finishReason }
+        const terminalReason = regularCalls.length > 0
+          ? { kind: 'tool-calls'          }
+          : (callResult.finishReason.kind === 'tool-calls' ? { kind: 'stop'          } : callResult.finishReason)
+        yield { type: 'finish', reason: terminalReason }
         return
       }
 
-      const sidekickCall = canDelegate
-        ? callResult.toolCalls.find(call => call.name === FUSION_SIDEKICK_TOOL_NAME)
-        : undefined
-      if (sidekickCall !== undefined) {
-        const assistantContent                 = []
-        if (callResult.reasoning.length > 0) assistantContent.push({ type: 'reasoning', text: callResult.reasoning })
-        if (callResult.text.length > 0) assistantContent.push({ type: 'text', text: callResult.text })
-        assistantContent.push(...callResult.toolCalls)
-        state.leadMessages.push(fusionAssistantMessage(options.provider, spec.leadModel, assistantContent))
-        for (const extraCall of callResult.toolCalls) {
-          if (extraCall.id === sidekickCall.id) continue
-          state.leadMessages.push(fusionToolResultMessage(
-            extraCall.id,
-            `Deferred while ${FUSION_SIDEKICK_TOOL_NAME} executes; re-issue after Sidekick finishes if still needed.`,
-            false,
-          ))
-        }
-        const parsed = parseSidekickArgs(sidekickCall.arguments)
-        const note = `[Fusion → ${spec.sidekickModel}] ${parsed.task.replace(/\s+/g, ' ').slice(0, 160)}\n`
-        for (const chunk of mapper.emitReasoningNote(note)) yield chunk
-        const systemMessages = options.messages.filter(m => m.role === 'system')
-        state.activeSidekick = {
-          leadCallId: sidekickCall.id,
-          task: parsed.task,
-          messages: [...systemMessages, fusionUserMessage(formatSidekickBrief(parsed.task, parsed.context))],
-          pendingToolCallIds: [],
-          steps: 0,
-          session: createProxySession(),
-        }
-        state.phase = 'sidekick'
-        state.lastUsed = Date.now()
-        handoffs += 1
-        continue
-      }
-
-      const regularCalls = callResult.toolCalls.filter(call => call.name !== FUSION_SIDEKICK_TOOL_NAME)
-      for (const call of regularCalls) {
-        for (const chunk of mapper.emitToolCall(call)) yield chunk
-      }
-      if (callResult.reasoning.length > 0 || callResult.text.length > 0 || regularCalls.length > 0) {
-        const assistantContent                 = []
-        if (callResult.reasoning.length > 0) assistantContent.push({ type: 'reasoning', text: callResult.reasoning })
-        if (callResult.text.length > 0) assistantContent.push({ type: 'text', text: callResult.text })
-        assistantContent.push(...regularCalls)
-        state.leadMessages.push(fusionAssistantMessage(options.provider, spec.leadModel, assistantContent))
-      }
-      state.pendingLeadToolCallIds = regularCalls.map(call => String(call.id))
-      state.lastUsed = Date.now()
+      armCapturedLead()
       if (mergedUsage !== undefined) yield { type: 'usage', usage: mergedUsage }
-      const terminalReason = regularCalls.length > 0
-        ? { kind: 'tool-calls'          }
-        : (callResult.finishReason.kind === 'tool-calls' ? { kind: 'stop'          } : callResult.finishReason)
-      yield { type: 'finish', reason: terminalReason }
-      return
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    } finally {
+      state.inFlight = Math.max(0, (state.inFlight ?? 1) - 1)
+      state.lastUsed = Date.now()
+      const leadEntry = this.proxySessions.get(`${convKey}:lead`)
+      if (leadEntry !== undefined) leadEntry.lastUsed = state.lastUsed
     }
-
-    if (mergedUsage !== undefined) yield { type: 'usage', usage: mergedUsage }
-    yield { type: 'finish', reason: { kind: 'stop' } }
   }
 
   ;       async *streamProxy(options                 , model        )                              {
@@ -2402,6 +2648,7 @@ export class DevinRuntime {
         yield* this.streamProxyFusion(options, fusionSpec)
         return
       }
+      const sessionSeed = this.conversationKey(options)
       const single = yield* this.streamProxyCall({
         baseOptions: options,
         model: fusionSpec.leadModel,
@@ -2410,18 +2657,20 @@ export class DevinRuntime {
         messages: options.messages,
         system: options.system,
         tools: options.tools,
-        sessionSeed: this.conversationKey(options),
+        sessionSeed,
         streamText: true,
         streamReasoning: true,
         streamToolCalls: true,
         deferTerminal: false,
       })
       if (single.usage !== undefined) {
-        this.recordSessionUsage(options.sessionId, single.accountId, fusionSpec.id, 'proxy', single.usage)
+        this.recordSessionUsage(options.sessionId, single.accountId, fusionSpec.id, 'proxy', single.usage, single.firstResponseAtMs)
       }
+      this.finalizeProxyKeepalive(options, sessionSeed, fusionSpec.leadModel, single)
       return
     }
 
+    const sessionSeed = this.conversationKey(options)
     const single = yield* this.streamProxyCall({
       baseOptions: options,
       model,
@@ -2430,14 +2679,305 @@ export class DevinRuntime {
       messages: options.messages,
       system: options.system,
       tools: options.tools,
-      sessionSeed: this.conversationKey(options),
+      sessionSeed,
       streamText: true,
       streamReasoning: true,
       streamToolCalls: true,
       deferTerminal: false,
     })
     if (single.usage !== undefined) {
-      this.recordSessionUsage(options.sessionId, single.accountId, model, 'proxy', single.usage)
+      this.recordSessionUsage(options.sessionId, single.accountId, model, 'proxy', single.usage, single.firstResponseAtMs)
+    }
+    this.finalizeProxyKeepalive(options, sessionSeed, model, single)
+  }
+
+          finalizeProxyKeepalive(
+    options                 ,
+    sessionSeed        ,
+    model        ,
+    single   
+                       
+                                   
+                                
+                             
+                      
+                               
+     ,
+  )       {
+    const sessionId = options.sessionId
+    if (typeof sessionId !== 'string' || sessionId.length === 0) return
+    if (single.finishReason.kind === 'error' || single.finishReason.kind === 'aborted') {
+      this.stopKeepalive(sessionId)
+      return
+    }
+    if ((options.purpose ?? 'main') !== 'main' || this.host.isSubagentSession?.(sessionId) === true) return
+    const promptTokens = ((single.usage?.inputTokens ?? 0) + (single.usage?.cacheReadTokens ?? 0) + (single.usage?.cacheWriteTokens ?? 0))
+      || (this.sessionUsage.get(sessionId)?.contextTokens ?? 0)
+    this.armKeepalive({
+      sessionId,
+      convKey: sessionSeed,
+      sessionSeed,
+      accountId: single.accountId,
+      model,
+      modelUid: single.modelUid,
+      body: single.requestBody,
+      firstResponseAtMs: single.firstResponseAtMs,
+      contextTokens: promptTokens,
+    })
+  }
+
+          pauseKeepalivesForSeed(sessionSeed        )       {
+    for (const target of this.keepaliveTargets.values()) {
+      if (target.sessionSeed !== sessionSeed) continue
+      if (target.timer !== undefined) {
+        clearTimeout(target.timer)
+        target.timer = undefined
+      }
+      if (target.inFlightAbort !== undefined) {
+        target.inFlightAbort.abort()
+        target.inFlightAbort = undefined
+      }
+    }
+  }
+
+          stopKeepalive(sessionId        )       {
+    const target = this.keepaliveTargets.get(sessionId)
+    if (target === undefined) return
+    this.keepaliveTargets.delete(sessionId)
+    if (target.timer !== undefined) {
+      clearTimeout(target.timer)
+      target.timer = undefined
+    }
+    if (target.inFlightAbort !== undefined) {
+      target.inFlightAbort.abort()
+      target.inFlightAbort = undefined
+    }
+  }
+
+          clearAllKeepalives()       {
+    for (const sessionId of [...this.keepaliveTargets.keys()]) {
+      this.stopKeepalive(sessionId)
+    }
+  }
+
+          isKeepaliveSeedActive(sessionSeed        )          {
+    for (const target of this.keepaliveTargets.values()) {
+      if (target.sessionSeed === sessionSeed && (target.timer !== undefined || target.inFlightAbort !== undefined)) {
+        return true
+      }
+    }
+    return false
+  }
+
+          isKeepaliveConvKeyActive(convKey        )          {
+    for (const target of this.keepaliveTargets.values()) {
+      if (target.convKey === convKey && (target.timer !== undefined || target.inFlightAbort !== undefined)) {
+        return true
+      }
+    }
+    return false
+  }
+
+          armKeepalive(input   
+                     
+                   
+                       
+                     
+                 
+                    
+                    
+                             
+                         
+   )       {
+    this.stopKeepalive(input.sessionId)
+    if (this.disposed || this.engineMode() !== 'proxy' || this.cacheKeepalive() === 'off') return
+    const minContext = this.host.keepaliveTiming?.minContextTokens ?? DEFAULT_KEEPALIVE_MIN_CONTEXT_TOKENS
+    if (input.contextTokens < minContext) return
+
+    const target                  = {
+      sessionId: input.sessionId,
+      convKey: input.convKey,
+      sessionSeed: input.sessionSeed,
+      accountId: input.accountId,
+      model: input.model,
+      modelUid: input.modelUid,
+      body: input.body,
+      idleSinceMs: Date.now(),
+      lastTouchAtMs: input.firstResponseAtMs,
+      pings: 0,
+      timer: undefined,
+      inFlightAbort: undefined,
+    }
+    this.keepaliveTargets.set(input.sessionId, target)
+
+    const maxSessions = Math.max(1, this.host.keepaliveTiming?.maxSessions ?? MAX_KEEPALIVE_SESSIONS)
+    while (this.keepaliveTargets.size > maxSessions) {
+      let oldest                             
+      for (const candidate of this.keepaliveTargets.values()) {
+        if (candidate === target) continue
+        if (oldest === undefined || candidate.idleSinceMs < oldest.idleSinceMs) oldest = candidate
+      }
+      if (oldest === undefined) break
+      this.stopKeepalive(oldest.sessionId)
+    }
+
+    this.scheduleNextKeepalive(target)
+  }
+
+          scheduleNextKeepalive(target                 )       {
+    if (target.timer !== undefined) {
+      clearTimeout(target.timer)
+      target.timer = undefined
+    }
+    if (this.disposed || this.keepaliveTargets.get(target.sessionId) !== target) return
+    const mode = this.cacheKeepalive()
+    if (this.engineMode() !== 'proxy' || mode === 'off') {
+      this.stopKeepalive(target.sessionId)
+      return
+    }
+    const budgetMs = cacheKeepaliveBudgetMs(mode)
+    const { ttlMs } = this.cacheTtlFor(target.model)
+    if (target.lastTouchAtMs + ttlMs >= target.idleSinceMs + budgetMs || Date.now() - target.idleSinceMs >= budgetMs) {
+      // Cache already outlives the configured idle budget; release the request snapshot cleanly.
+      target.body = new Uint8Array(0)
+      return
+    }
+    const leadMs = this.host.keepaliveTiming?.leadMs ?? KEEPALIVE_SAFETY_LEAD_MS
+    const minIntervalMs = this.host.keepaliveTiming?.minIntervalMs ?? MIN_KEEPALIVE_INTERVAL_MS
+    const intervalMs = Math.max(minIntervalMs, ttlMs - leadMs)
+    const delayMs = Math.max(1, target.lastTouchAtMs + intervalMs - Date.now())
+    target.timer = setTimeout(() => {
+      target.timer = undefined
+      this.launchKeepalivePing(target)
+    }, delayMs)
+    target.timer.unref?.()
+  }
+
+          launchKeepalivePing(target                 )       {
+    let task               
+    task = this.runKeepalivePing(target).catch(() => undefined).finally(() => {
+      this.keepaliveTasks.delete(task)
+    })
+    this.keepaliveTasks.add(task)
+  }
+
+          async runKeepalivePing(target                 )                {
+    if (
+      this.disposed
+      || this.keepaliveTargets.get(target.sessionId) !== target
+      || this.inFlightSeeds.has(target.sessionSeed)
+    ) return
+    if (this.engineMode() !== 'proxy' || this.cacheKeepalive() === 'off' || target.body.length === 0) {
+      this.stopKeepalive(target.sessionId)
+      return
+    }
+    const slot = this.slots.get(target.accountId)
+    const credential = slot?.credential
+    if (slot === undefined || !slot.layout.enabled || credential === undefined || this.pool.cooldown(target.accountId) !== undefined) {
+      this.stopKeepalive(target.sessionId)
+      return
+    }
+
+    const attemptPing = async (maxTokens                          
+                                                                      
+                                   
+    ) => {
+      const controller = new AbortController()
+      target.inFlightAbort = controller
+      const timeout = setTimeout(() => controller.abort(), KEEPALIVE_PING_TIMEOUT_MS)
+      timeout.unref?.()
+      let firstDeltaAtMs                    
+      let pingUsage                        
+      try {
+        const pingBody = buildKeepalivePingBody(target.body, maxTokens)
+        for await (const event of streamChat({
+          endpoint: credential.apiServerUrl,
+          apiKey: credential.apiKey,
+          body: pingBody,
+          signal: controller.signal,
+          ...(this.host.fetchProxy !== undefined ? { fetchImpl: this.host.fetchProxy } : {}),
+        })) {
+          if (event.type === 'failure') {
+            return { ok: false, code: event.failure.code }
+          }
+          firstDeltaAtMs ??= Date.now()
+          if (event.delta.usage !== undefined) pingUsage = event.delta.usage
+          if (maxTokens === null) {
+            controller.abort()
+            return { ok: true, touchAtMs: firstDeltaAtMs, usage: pingUsage }
+          }
+        }
+        if (firstDeltaAtMs === undefined) return { ok: false, code: 'EMPTY_RESPONSE' }
+        return { ok: true, touchAtMs: firstDeltaAtMs, usage: pingUsage }
+      } catch {
+        return { ok: false, code: 'TRANSPORT' }
+      } finally {
+        clearTimeout(timeout)
+        if (target.inFlightAbort === controller) target.inFlightAbort = undefined
+      }
+    }
+
+    const useFullMaxTokens = this.fullMaxTokensKeepaliveModels.has(target.modelUid)
+    let outcome = await attemptPing(useFullMaxTokens ? null : 1)
+    if (
+      !outcome.ok
+      && outcome.code === 'CLIENT'
+      && !useFullMaxTokens
+      && !this.disposed
+      && this.keepaliveTargets.get(target.sessionId) === target
+      && !this.inFlightSeeds.has(target.sessionSeed)
+    ) {
+      this.fullMaxTokensKeepaliveModels.add(target.modelUid)
+      outcome = await attemptPing(null)
+    }
+
+    if (
+      this.disposed
+      || this.keepaliveTargets.get(target.sessionId) !== target
+      || this.inFlightSeeds.has(target.sessionSeed)
+    ) return
+
+    if (!outcome.ok) {
+      this.stopKeepalive(target.sessionId)
+      return
+    }
+    if (outcome.usage !== undefined && (outcome.usage.cacheReadTokens ?? 0) === 0 && (outcome.usage.inputTokens ?? 0) > 0) {
+      this.stopKeepalive(target.sessionId)
+      return
+    }
+
+    target.pings += 1
+    target.lastTouchAtMs = outcome.touchAtMs
+    if (outcome.usage !== undefined) {
+      const pingTotal = outcome.usage.totalTokens
+        ?? ((outcome.usage.inputTokens ?? 0) + (outcome.usage.outputTokens ?? 0) + (outcome.usage.cacheReadTokens ?? 0) + (outcome.usage.cacheWriteTokens ?? 0))
+      slot.usage.inputTokens += outcome.usage.inputTokens ?? 0
+      slot.usage.outputTokens += outcome.usage.outputTokens ?? 0
+      slot.usage.totalTokens += pingTotal
+    }
+    const prevUsage = this.sessionUsage.get(target.sessionId)
+    if (prevUsage !== undefined) {
+      this.sessionUsage.set(target.sessionId, {
+        ...prevUsage,
+        updatedAt: new Date(outcome.touchAtMs).toISOString(),
+      })
+    }
+    const ps = this.proxySessions.get(target.sessionSeed)
+    if (ps !== undefined) ps.lastUsed = Date.now()
+    const fs = this.fusionStates.get(target.convKey)
+    if (fs !== undefined) fs.lastUsed = Date.now()
+    this.scheduleNextKeepalive(target)
+  }
+
+          reconcileKeepalives()       {
+    if (this.engineMode() !== 'proxy' || this.cacheKeepalive() === 'off') {
+      this.clearAllKeepalives()
+      return
+    }
+    for (const target of [...this.keepaliveTargets.values()]) {
+      if (target.inFlightAbort === undefined && target.body.length > 0) {
+        this.scheduleNextKeepalive(target)
+      }
     }
   }
 
@@ -2781,27 +3321,92 @@ export class DevinRuntime {
     }
   }
 
+          proxyStickyTtlMs(model        )         {
+    const mainTtl = this.config.idleSessionTtlMs
+    if (mainTtl < DEFAULT_PROMPT_CACHE_TTL_MS) return mainTtl
+    return Math.max(mainTtl, this.cacheTtlFor(model).ttlMs)
+  }
+
+          isProxyEntryBusy(key        , entry                   )          {
+    if (entry.inFlight > 0 || this.conversationLocks.isLocked(key) || this.isKeepaliveSeedActive(key)) return true
+    const match = /^(.*):(lead|sidekick)$/.exec(key)
+    if (match === null) return false
+    const baseKey = match[1]          
+    const role = match[2]                       
+    if (this.conversationLocks.isLocked(baseKey)) return true
+    const fusion = this.fusionStates.get(baseKey)
+    if (fusion === undefined) return false
+    return (fusion.inFlight ?? 0) > 0 || role === 'lead' || fusion.activeSidekick !== undefined
+  }
+
+          evictExcessIdleEntries                                (
+    map                ,
+    maxIdle        ,
+    isIdle                                    ,
+    onDelete                        ,
+  )       {
+    const idle                = []
+    for (const [key, value] of map.entries()) {
+      if (isIdle(key, value)) idle.push([key, value])
+    }
+    if (idle.length <= maxIdle) return
+    idle.sort((a, b) => a[1].lastUsed - b[1].lastUsed)
+    for (const [key] of idle.slice(0, idle.length - maxIdle)) {
+      map.delete(key)
+      onDelete?.(key)
+    }
+  }
+
   /** Periodic sweep: retire idle conversations and idle account processes. */
           sweep()       {
     const mainTtl = this.config.idleSessionTtlMs
-    const lowMem = freemem() < LOW_MEMORY_BYTES
+    const lowMem = availableMemoryBytes(this.host.availableMemory) < LOW_MEMORY_BYTES
     const effectiveMainTtl = lowMem ? Math.min(mainTtl, LOW_MEMORY_IDLE_TTL_MS) : mainTtl
     const subTtl = this.config.subagentSessionTtlMs ?? DEFAULT_SUBAGENT_SESSION_TTL_MS
     const effectiveProcTtl = lowMem ? Math.min(this.config.idleProcessTtlMs, LOW_MEMORY_IDLE_TTL_MS) : this.config.idleProcessTtlMs
     const now = Date.now()
     for (const conv of [...this.conversations.values()]) {
-      if (conv.opening || (conv.turn !== undefined && !conv.turn.isFinished)) continue
+      if (conv.opening || (conv.turn !== undefined && !conv.turn.isFinished) || this.conversationLocks.isLocked(conv.key)) continue
       const ttl = conv.isSubagent === true ? Math.min(effectiveMainTtl, subTtl) : effectiveMainTtl
       if (now - conv.lastUsed > ttl) {
         this.resetConversation(conv)
         this.conversations.delete(conv.key)
       }
     }
-    for (const [key, entry] of [...this.proxySessions.entries()]) {
-      if (now - entry.lastUsed > effectiveMainTtl) this.proxySessions.delete(key)
-    }
     for (const [key, state] of [...this.fusionStates.entries()]) {
-      if (now - state.lastUsed > effectiveMainTtl) this.fusionStates.delete(key)
+      if ((state.inFlight ?? 0) > 0 || this.conversationLocks.isLocked(key) || this.isKeepaliveConvKeyActive(key)) continue
+      const spec = resolveFusionSpec(state.specId, this.fusionPresetsList())
+      const ttl = this.proxyStickyTtlMs(spec?.leadModel ?? state.specId)
+      if (now - state.lastUsed > ttl) {
+        this.fusionStates.delete(key)
+        this.dropIdleProxySession(`${key}:lead`)
+        this.dropIdleProxySession(`${key}:sidekick`)
+      }
+    }
+    this.evictExcessIdleEntries(
+      this.fusionStates,
+      MAX_IDLE_FUSION_STATES,
+      (key, state) => (state.inFlight ?? 0) === 0 && !this.conversationLocks.isLocked(key) && !this.isKeepaliveConvKeyActive(key),
+      (key) => {
+        this.dropIdleProxySession(`${key}:lead`)
+        this.dropIdleProxySession(`${key}:sidekick`)
+      },
+    )
+    for (const [key, entry] of [...this.proxySessions.entries()]) {
+      if (this.isProxyEntryBusy(key, entry)) continue
+      if (now - entry.lastUsed > this.proxyStickyTtlMs(entry.model)) {
+        this.proxySessions.delete(key)
+      }
+    }
+    this.evictExcessIdleEntries(
+      this.proxySessions,
+      MAX_IDLE_PROXY_SESSIONS,
+      (key, entry) => !this.isProxyEntryBusy(key, entry),
+    )
+    for (const [sessionId, target] of [...this.keepaliveTargets.entries()]) {
+      if (target.timer === undefined && target.inFlightAbort === undefined && now - target.lastTouchAtMs > effectiveMainTtl) {
+        this.keepaliveTargets.delete(sessionId)
+      }
     }
     for (const slot of this.slots.values()) {
       if (!slot.proc?.alive || this.liveSessionsOf(slot.layout.id) > 0 || slot.probing > 0) {
@@ -2821,6 +3426,7 @@ export class DevinRuntime {
 
           async disposeOnce()                {
     this.disposed = true
+    this.clearAllKeepalives()
     if (this.sweeper !== undefined) {
       clearInterval(this.sweeper)
       this.sweeper = undefined
@@ -2830,6 +3436,7 @@ export class DevinRuntime {
     if (this.preflightTask !== undefined) await this.preflightTask.catch(() => undefined)
     if (this.metadataTask !== undefined) await this.metadataTask.catch(() => undefined)
     if (this.modelConfigsTask !== undefined) await this.modelConfigsTask.catch(() => undefined)
+    await Promise.allSettled([...this.keepaliveTasks])
     await Promise.all([...this.slots.values()].map(slot => slot.starting?.catch(() => undefined)))
     for (const conv of this.conversations.values()) this.resetConversation(conv)
     this.conversations.clear()

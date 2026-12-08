@@ -22,25 +22,30 @@ export function ToolCallId(id: string): ToolCallId {
 export interface LlmFailure {
   message: string
   code: string
+  status?: number
   providerRetryAfterMs?: number
 }
 
 /** Structured provider or transport error carrying a stable failure code. */
 export class LlmError extends Error {
   readonly code: string
+  readonly status?: number
   readonly providerRetryAfterMs?: number
   override readonly cause?: unknown
 
   constructor(
     message: string,
     code: string,
-    options?: { cause?: unknown; providerRetryAfterMs?: number } | LlmFailure,
+    options?: { cause?: unknown; providerRetryAfterMs?: number; status?: number } | LlmFailure,
   ) {
     const cause = options && 'cause' in options ? options.cause : undefined
     super(message, cause !== undefined ? { cause } : undefined)
     this.name = 'LlmError'
     this.code = code
     if (cause !== undefined) this.cause = cause
+    if (options?.status !== undefined) {
+      this.status = options.status
+    }
     if (options?.providerRetryAfterMs !== undefined) {
       this.providerRetryAfterMs = options.providerRetryAfterMs
     }
@@ -48,9 +53,12 @@ export class LlmError extends Error {
 
   /** Structured failure metadata for callers, stream retries, and tests. */
   get failure(): LlmFailure {
-    return this.providerRetryAfterMs !== undefined
-      ? { message: this.message, code: this.code, providerRetryAfterMs: this.providerRetryAfterMs }
-      : { message: this.message, code: this.code }
+    return {
+      message: this.message,
+      code: this.code,
+      ...(this.status !== undefined ? { status: this.status } : {}),
+      ...(this.providerRetryAfterMs !== undefined ? { providerRetryAfterMs: this.providerRetryAfterMs } : {}),
+    }
   }
 }
 

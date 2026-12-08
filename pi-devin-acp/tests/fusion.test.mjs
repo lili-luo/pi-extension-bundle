@@ -37,7 +37,7 @@ function writeKey(home, accountId, key) {
   writeFileSync(path, `windsurf_api_key = "${key}"\n`)
 }
 
-function makeProxyRuntime({ home = freshHome(), fusionPresets = [], fetchProxy, fetchProto, ...overrides } = {}) {
+function makeProxyRuntime({ home = freshHome(), fusionPresets = [], availableMemory, keepaliveTiming, fetchProxy, fetchProto, ...overrides } = {}) {
   const accounts = [{ id: 'a', displayName: '', enabled: true, visibleModels: [], priority: 1, weight: 1 }]
   const config = {
     provider: 'devin',
@@ -49,6 +49,7 @@ function makeProxyRuntime({ home = freshHome(), fusionPresets = [], fetchProxy, 
     accounts,
     configVersion: CONFIG_VERSION,
     engineMode: 'proxy',
+    cacheKeepalive: '30m',
     defaultMode: 'auto',
     permissionPolicy: 'auto-allow',
     contextWindow: 0,
@@ -74,6 +75,8 @@ function makeProxyRuntime({ home = freshHome(), fusionPresets = [], fetchProxy, 
     resolveImage: async () => undefined,
     log: { info: () => undefined, warn: () => undefined },
     onModelsChanged: () => undefined,
+    ...availableMemory !== undefined ? { availableMemory } : {},
+    ...keepaliveTiming !== undefined ? { keepaliveTiming } : {},
     ...fetchProxy !== undefined ? { fetchProxy } : {},
     ...fetchProto !== undefined ? { fetchProto } : {},
   }
@@ -475,6 +478,141 @@ test('Pi Proxy Fusion handles maxSidekickSteps=1 cap, Sidekick failure recovery,
     callNum = 0
     const sOff = await collect(runtime.stream({ provider: 'devin', model: 'fusion-claude-opus-5-5-medium-sidekick-swe-2-1-medium', sessionId: 'sess-off', messages: [userMsg('Go', 'u-5')], tools: sampleTools }))
     assert.equal(sOff.filter(c => c.type === 'text-delta').map(c => c.text).join(''), 'Official Fusion in proxy mode ok.')
+  } finally {
+    await runtime.dispose()
+  }
+})
+
+test('Pi Proxy Fusion preserves sticky Lead identity across >60s in-flight streams and low-memory sweeps, and cleans up completed Sidekick sessions', async () => {
+  const home = freshHome()
+  writeKey(home, 'a', 'key-a')
+  const captured = []
+  let seq = 0
+  let releaseCall1
+  const call1InFlight = new Promise((resolve) => { releaseCall1 = resolve })
+  let continueCall1
+  const allowCall1Finish = new Promise((resolve) => { continueCall1 = resolve })
+
+  const { runtime } = makeProxyRuntime({
+    home,
+    idleSessionTtlMs: 480_000,
+    availableMemory: () => 98 * 1024 * 1024,
+    fusionPresets: [{
+      id: 'custom-fusion-sticky-sweep',
+      name: 'Sticky Sweep',
+      leadModel: 'claude-opus-5-5',
+      leadEffort: 'medium',
+      sidekickModel: 'swe-2-1',
+      sidekickEffort: 'medium',
+      maxSidekickSteps: 0,
+      sidekickPrompt: '',
+      enabled: true,
+    }],
+    fetchProxy: async (_url, init) => {
+      const req = decodeProxyRequest(init)
+      captured.push(req)
+      seq += 1
+      const current = seq
+      return {
+        status: 200,
+        stream: (async function* () {
+          if (current === 1) {
+            releaseCall1()
+            await allowCall1Finish
+            yield encodeConnectFrame(replyBytes({
+              stopReason: 10,
+              toolCalls: [{ id: 'sk-1', name: FUSION_SIDEKICK_TOOL_NAME, argumentsJson: '{"task":"Check file"}' }],
+            }))
+          } else if (current === 2) {
+            yield encodeConnectFrame(replyBytes({
+              stopReason: 10,
+              toolCalls: [{ id: 'host-1', name: 'read_file', argumentsJson: '{"path":"a.ts"}' }],
+            }))
+          } else if (current === 3) {
+            yield encodeConnectFrame(replyBytes({ text: 'Done inspecting a.ts.' }))
+          } else if (current === 4) {
+            yield encodeConnectFrame(replyBytes({ text: 'Lead finished turn 1.' }))
+          } else {
+            yield encodeConnectFrame(replyBytes({ text: 'Lead finished turn 2.' }))
+          }
+          yield Buffer.from([0x02, 0, 0, 0, 2, 0x7b, 0x7d])
+        })(),
+      }
+    },
+  })
+
+  try {
+    await runtime.refreshAccounts()
+    const t1Task = collect(runtime.stream({
+      provider: 'devin',
+      model: 'custom-fusion-sticky-sweep',
+      sessionId: 'sess-fusion-sticky',
+      messages: [userMsg('Start fusion', 'u-f1')],
+      tools: sampleTools,
+    }))
+    await call1InFlight
+
+    const fusionState = runtime.fusionStates.get('main:sess-fusion-sticky')
+    const leadEntry = runtime.proxySessions.get('main:sess-fusion-sticky:lead')
+    assert.ok(fusionState && leadEntry)
+    assert.equal(fusionState.inFlight, 1)
+    assert.equal(leadEntry.inFlight, 1)
+
+    fusionState.lastUsed = Date.now() - 180_000
+    leadEntry.lastUsed = Date.now() - 180_000
+    runtime.sweep()
+    assert.equal(runtime.fusionStates.has('main:sess-fusion-sticky'), true)
+    assert.equal(runtime.proxySessions.has('main:sess-fusion-sticky:lead'), true)
+
+    continueCall1()
+    const t1 = await t1Task
+    assert.equal(t1.at(-1).reason.kind, 'tool-calls')
+    assert.equal(runtime.proxySessions.has('main:sess-fusion-sticky:sidekick'), true)
+
+    const sidekickEntry = runtime.proxySessions.get('main:sess-fusion-sticky:sidekick')
+    fusionState.lastUsed = Date.now() - 240_000
+    leadEntry.lastUsed = Date.now() - 240_000
+    sidekickEntry.lastUsed = Date.now() - 240_000
+    runtime.sweep()
+    assert.equal(runtime.fusionStates.has('main:sess-fusion-sticky'), true)
+    assert.equal(runtime.proxySessions.has('main:sess-fusion-sticky:lead'), true)
+    assert.equal(runtime.proxySessions.has('main:sess-fusion-sticky:sidekick'), true)
+
+    const t2 = await collect(runtime.stream({
+      provider: 'devin',
+      model: 'custom-fusion-sticky-sweep',
+      sessionId: 'sess-fusion-sticky',
+      messages: [userMsg('Start fusion', 'u-f1'), toolResultMsg('host-1', 'file body')],
+      tools: sampleTools,
+    }))
+    assert.equal(t2.filter(c => c.type === 'text-delta').map(c => c.text).join(''), 'Lead finished turn 1.')
+    assert.equal(runtime.proxySessions.has('main:sess-fusion-sticky:sidekick'), false, 'completed sidekick session is removed')
+    assert.equal(fusionState.inFlight, 0)
+    assert.equal(leadEntry.inFlight, 0)
+
+    fusionState.lastUsed = Date.now() - 240_000
+    leadEntry.lastUsed = Date.now() - 240_000
+    runtime.sweep()
+
+    const t3 = await collect(runtime.stream({
+      provider: 'devin',
+      model: 'custom-fusion-sticky-sweep',
+      sessionId: 'sess-fusion-sticky',
+      messages: [
+        userMsg('Start fusion', 'u-f1'),
+        { id: 'a-1', role: 'assistant', content: [{ type: 'text', text: 'Lead finished turn 1.' }] },
+        userMsg('Follow up', 'u-f2'),
+      ],
+      tools: sampleTools,
+    }))
+    assert.equal(t3.filter(c => c.type === 'text-delta').map(c => c.text).join(''), 'Lead finished turn 2.')
+    assert.equal(captured.length, 5)
+    assert.equal(captured[0].fingerprint, captured[3].fingerprint)
+    assert.equal(captured[0].trajectoryId, captured[3].trajectoryId)
+    assert.equal(captured[0].cascadeId, captured[3].cascadeId)
+    assert.equal(captured[0].fingerprint, captured[4].fingerprint)
+    assert.equal(captured[0].trajectoryId, captured[4].trajectoryId)
+    assert.equal(captured[0].cascadeId, captured[4].cascadeId)
   } finally {
     await runtime.dispose()
   }

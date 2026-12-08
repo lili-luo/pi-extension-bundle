@@ -45,7 +45,7 @@ pi -e ./pi-devin-acp
 ## 双引擎：`ACP` vs `Proxy`
 
 - **`ACP`（`native`，默认）**：在当前 Pi 工作目录（`cwd`）中为每个账号启动独立的 `devin acp --process-model in-process`，Devin 原生 agent 在工作区内直接读写文件与执行命令；同一会话增量续聊，历史变更或换号后通过 `<pi_history>` 重建会话。
-- **`Proxy`（`proxy`，反代）**：直接通过 Connect-RPC 调用 `ApiServerService/GetChatMessage`，不拉起 `devin acp` 子进程；同会话按 `(conversationId, accountId)` 复用稳定的 `fingerprint`、`trajectoryId`、`cascadeId` 与确定性消息 UUID 以稳定命中后端 Prompt Cache，支持工具调用、当前轮内联图片与推理强度映射，全部工具交回 Pi 执行；选择自定义 `custom-fusion-*` 或官方 `fusion-*` 组合时启用**双上下文 Proxy Fusion**（Lead 规划/审校 + 独立上下文 Sidekick 执行全部 Pi 工具）；并按 `GetCliModelConfigs` 下发的模型缓存保留时长在 Pi 页脚与 `/devin status` 实时显示缓存过期倒计时。
+- **`Proxy`（`proxy`，反代）**：直接通过 Connect-RPC 调用 `ApiServerService/GetChatMessage`，不拉起 `devin acp` 子进程；同会话按 `(conversationId, accountId)` 复用稳定的 `fingerprint`、`trajectoryId`、`cascadeId` 与确定性消息 UUID（同优先级多账号按活跃会话数均衡分配并保持单会话粘性），历史 `user`/`tool` 图片跨步保留以避免 KV-Cache 前缀失效（超过 20 张或 20 MiB 或触发 `413` 时单调分批卸载最早图片为占位符），支持工具调用与推理强度映射，全部工具交回 Pi 执行；选择自定义 `custom-fusion-*` 或官方 `fusion-*` 组合时启用**双上下文 Proxy Fusion**（Lead 规划/审校 + 独立上下文 Sidekick 执行全部 Pi 工具）；按 `GetCliModelConfigs` 下发的模型缓存保留时长在 Pi 页脚与 `/devin status` 实时显示缓存过期倒计时，并在空闲时按 `TTL - 25s`（自 Prefill 完成计时，上下文 `>= 16K`）轻量保活续期（默认 `30m`，可通过 `/devin keepalive` 切换）。
 
 运行 `/devin mode acp` 或 `/devin mode proxy` 即可即时切换，无需重启 Pi。
 
@@ -62,6 +62,7 @@ pi -e ./pi-devin-acp
 | `/devin status` | 查看当前引擎、CLI 版本、已启用/可用模型数、活跃会话、Prompt Cache 剩余倒计时及账号池状态 |
 | `/devin quota [--force] [accountId]` | 查询实时计划额度（日/周配额剩余百分比、重置时间、ACU/按量余额） |
 | `/devin mode [acp\|proxy]` | 切换引擎模式（`acp` 对应 `native`） |
+| `/devin keepalive [off\|30m\|2h\|always]` | 设置反代 Prompt Cache 空闲保活时长预算（默认 `30m`，上下文 `>= 16K` 自动续期） |
 | `/devin fusion [list\|add\|enable\|disable\|remove]` | 管理反代双上下文 Fusion 自定义组合（副手默认全自动不限步数，可选指定 `--lead-effort`、`--sidekick-effort`、`--prompt`） |
 | `/devin models [list\|allow <id...>\|reset]` | 查看可用模型或设置/重置暴露白名单 |
 | `/devin accounts list` | 列出所有已配置账号、登录来源、优先级/权重与冷却状态 |

@@ -338,6 +338,7 @@ test('registerDevinExtension wires provider, /devin commands, quota, accounts, i
   const devinCmd = commands.get('devin')
   assert.ok(devinCmd.getArgumentCompletions('mode ').some(c => c.value === 'mode acp'))
   assert.ok(devinCmd.getArgumentCompletions('mode p').some(c => c.value === 'mode proxy'))
+  assert.ok(devinCmd.getArgumentCompletions('keepalive 2').some(c => c.value === 'keepalive 2h'))
   assert.ok(devinCmd.getArgumentCompletions('accounts i').some(c => c.value === 'accounts import-dsh'))
 
   const notices = []
@@ -372,11 +373,24 @@ test('registerDevinExtension wires provider, /devin commands, quota, accounts, i
   await listeners.get('session_tree')({}, makeCtx())
   assert.equal(statuses.at(-1).val, 'devin: acp')
 
-  // /devin mode, status, quota, models, refresh
+  // /devin mode, keepalive, status, quota, models, refresh
   await handleCommand('mode proxy', makeCtx())
   assert.equal(runtime.engineMode(), 'proxy')
   assert.equal(statuses.at(-1).val, 'devin: proxy')
   assert.equal(loadConfigFile(configPath).config.engineMode, 'proxy')
+
+  assert.equal(defaultConfig().cacheKeepalive, '30m')
+  await handleCommand('keepalive 2h', makeCtx())
+  assert.equal(runtime.cacheKeepalive(), '2h')
+  assert.equal(loadConfigFile(configPath).config.cacheKeepalive, '2h')
+  await handleCommand('status', makeCtx())
+  assert.match(notices.at(-1).msg, /Engine: Proxy \(GetChatMessage\) \| Keepalive: 2h/)
+  selectQueue.push('always — Renew indefinitely while session stays idle')
+  await handleCommand('keepalive', makeCtx())
+  assert.equal(runtime.cacheKeepalive(), 'always')
+  await handleCommand('keepalive invalid', makeCtx())
+  assert.equal(notices.at(-1).level, 'error')
+  await handleCommand('keepalive 30m', makeCtx())
 
   await handleCommand('mode acp', makeCtx())
   assert.equal(runtime.engineMode(), 'native')
@@ -548,6 +562,17 @@ test('proxy turn updates footer countdown and /devin status cache line', async (
       model: 'swe-2-1',
     }, 1_700_000_001_000)
     assert.match(reportExpired, /Prompt cache: expired \(default\)/)
+
+    const reportKeepalive = formatStatusReport(runtime.status(), {
+      expiresAt: new Date(1_700_000_263_000).toISOString(),
+      ttlMs: 300_000,
+      updatedAt: new Date(1_699_999_963_000).toISOString(),
+      source: 'server-config',
+      model: 'swe-2-1',
+      keepalive: true,
+      pings: 2,
+    }, 1_700_000_000_000)
+    assert.match(reportKeepalive, /Prompt cache: 4:23 remaining \(server-config\) · keepalive active \(renewed 2x\)/)
 
     // /devin fusion add, list, disable, enable, remove & status breakdown
     const { loadConfigFile } = await import('../lib/config.js')

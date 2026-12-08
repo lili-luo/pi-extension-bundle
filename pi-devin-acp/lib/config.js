@@ -36,6 +36,13 @@ export const ENGINE_MODES = ['native', 'proxy']
 /** One engine mode. */
                                                       
 
+/** Proxy prompt-cache keepalive retention options. */
+export const CACHE_KEEPALIVE_MODES = ['off', '30m', '2h', 'always']         
+/** One proxy prompt-cache keepalive mode. */
+                                                                       
+/** Default proxy prompt-cache keepalive window. */
+export const DEFAULT_CACHE_KEEPALIVE                     = '30m'
+
 /** One declared Devin account of the pool. */
                                  
                                                                                                    
@@ -58,6 +65,10 @@ export const CUSTOM_FUSION_PREFIX = 'custom-fusion-'
 export const DEFAULT_MAX_SIDEKICK_STEPS = 0
 export const MAX_FUSION_PRESETS = 32
 export const MAX_SIDEKICK_PROMPT_CHARS = 1000
+export const DEFAULT_PROXY_MAX_IMAGES = 20
+export const DEFAULT_PROXY_MAX_IMAGE_BYTES = 20 * 1024 * 1024
+export const DEFAULT_PROXY_IMAGE_OFFLOAD_COUNT_QUANTUM = 5
+export const DEFAULT_PROXY_IMAGE_OFFLOAD_BYTE_QUANTUM = 4 * 1024 * 1024
 const CUSTOM_FUSION_RE = /^custom-fusion-[a-z0-9][a-z0-9._-]{0,63}$/
 
 /** One custom Lead + Sidekick Fusion pairing (active in proxy mode). */
@@ -130,6 +141,8 @@ export function slugifyFusionPresetId(raw        , existingIds                  
                        
                                               
                         
+                                                                                       
+                                    
                                                                                         
                            
                                                                                                      
@@ -140,6 +153,14 @@ export function slugifyFusionPresetId(raw        , existingIds                  
                          
                                                                   
                                
+                                                                                       
+                         
+                                                                                                            
+                             
+                                                                            
+                                        
+                                                                           
+                                       
                                                                             
                        
                                          
@@ -297,6 +318,7 @@ export function defaultConfig()         {
     accounts: [],
     configVersion: 0,
     engineMode: 'native',
+    cacheKeepalive: DEFAULT_CACHE_KEEPALIVE,
     defaultMode: 'auto',
     permissionPolicy: 'auto-allow',
     contextWindow: 0,
@@ -345,11 +367,16 @@ export function validateConfig(raw         )         {
     accounts: rawAccounts,
     configVersion: intInRange(rec.configVersion, 0, Number.MAX_SAFE_INTEGER, base.configVersion),
     engineMode,
+    cacheKeepalive: asCacheKeepaliveMode(rec.cacheKeepalive) ?? base.cacheKeepalive,
     defaultMode: asModeSelector(rec.defaultMode) ?? base.defaultMode,
     permissionPolicy: asPermissionPolicy(rec.permissionPolicy) ?? base.permissionPolicy,
     contextWindow: intInRange(rec.contextWindow, 0, 2_097_152, base.contextWindow),
     visibleModels: stringArray(rec.visibleModels),
     fusionPresets: rawFusionPresets,
+    ...(typeof rec.proxyMaxImages === 'number' ? { proxyMaxImages: intInRange(rec.proxyMaxImages, 1, 1000, DEFAULT_PROXY_MAX_IMAGES) } : {}),
+    ...(typeof rec.proxyMaxImageBytes === 'number' ? { proxyMaxImageBytes: intInRange(rec.proxyMaxImageBytes, 1024, 512 * 1024 * 1024, DEFAULT_PROXY_MAX_IMAGE_BYTES) } : {}),
+    ...(typeof rec.proxyImageOffloadCountQuantum === 'number' ? { proxyImageOffloadCountQuantum: intInRange(rec.proxyImageOffloadCountQuantum, 1, 1000, DEFAULT_PROXY_IMAGE_OFFLOAD_COUNT_QUANTUM) } : {}),
+    ...(typeof rec.proxyImageOffloadByteQuantum === 'number' ? { proxyImageOffloadByteQuantum: intInRange(rec.proxyImageOffloadByteQuantum, 1024, 512 * 1024 * 1024, DEFAULT_PROXY_IMAGE_OFFLOAD_BYTE_QUANTUM) } : {}),
     quotaEnabled: booleanValue(rec.quotaEnabled, base.quotaEnabled),
     quotaRefreshMs: intInRange(rec.quotaRefreshMs, 5_000, 86_400_000, base.quotaRefreshMs),
     maxLiveSessions: intInRange(rec.maxLiveSessions, 1, 64, base.maxLiveSessions),
@@ -697,6 +724,31 @@ export function asPermissionPolicy(value         )                              
  */
 export function asEngineMode(value         )                         {
   return typeof value === 'string' && (ENGINE_MODES                     ).includes(value) ? (value              ) : undefined
+}
+
+/**
+ * Narrow an arbitrary id to a cache keepalive mode.
+ * @param value - requested keepalive mode.
+ * @returns the mode, or undefined when invalid.
+ */
+export function asCacheKeepaliveMode(value         )                                 {
+  return typeof value === 'string' && (CACHE_KEEPALIVE_MODES                     ).includes(value)
+    ? (value                      )
+    : undefined
+}
+
+/**
+ * Convert a {@link CacheKeepaliveMode} into a maximum idle keepalive duration in milliseconds.
+ * @param mode - keepalive mode.
+ * @returns idle budget in ms (`0` when off, `Infinity` when always).
+ */
+export function cacheKeepaliveBudgetMs(mode                    )         {
+  switch (mode) {
+    case 'off': return 0
+    case '30m': return 30 * 60_000
+    case '2h': return 2 * 60 * 60_000
+    case 'always': return Number.POSITIVE_INFINITY
+  }
 }
 
 /**

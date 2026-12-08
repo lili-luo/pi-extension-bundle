@@ -18,7 +18,7 @@ export interface WireField {
   bytes: Uint8Array | undefined
 }
 
-function varintBytes(value: number | bigint): number[] {
+function varintBytes(value: number | bigint): Uint8Array {
   const out: number[] = []
   let rest = BigInt(value)
   for (;;) {
@@ -26,19 +26,125 @@ function varintBytes(value: number | bigint): number[] {
     rest >>= 7n
     if (rest === 0n) {
       out.push(byte)
-      return out
+      return Uint8Array.from(out)
     }
     out.push(byte | 0x80)
   }
 }
 
-function tagBytes(field: number, wire: number): number[] {
+function tagBytes(field: number, wire: number): Uint8Array {
   return varintBytes((field << 3) | wire)
+}
+
+function appendBytes(into: number[], data: Uint8Array): void {
+  for (const byte of data) into.push(byte)
+}
+
+/**
+ * Chunk-buffered protobuf wire encoder. Collects `Uint8Array` slices and packs
+ * them once in {@link finish}, avoiding argument-spread call-stack limits on
+ * large fields.
+ */
+export class ProtoWriter {
+  private readonly chunks: Uint8Array[] = []
+  private totalLength = 0
+
+  private pushChunk(chunk: Uint8Array): void {
+    if (chunk.length === 0) return
+    this.chunks.push(chunk)
+    this.totalLength += chunk.length
+  }
+
+  /**
+   * Append a length-delimited bytes field.
+   * @param field - protobuf field number.
+   * @param data - raw bytes payload.
+   */
+  bytes(field: number, data: Uint8Array): void {
+    this.pushChunk(tagBytes(field, 2))
+    this.pushChunk(varintBytes(data.length))
+    this.pushChunk(data)
+  }
+
+  /**
+   * Append a UTF-8 string field. An empty string is omitted.
+   * @param field - protobuf field number.
+   * @param value - string value.
+   */
+  string(field: number, value: string): void {
+    if (value.length === 0) return
+    this.bytes(field, textEncoder.encode(value))
+  }
+
+  /**
+   * Append a varint field. Zero is omitted.
+   * @param field - protobuf field number.
+   * @param value - integer value.
+   */
+  varint(field: number, value: number | bigint): void {
+    if (value === 0 || value === 0n) return
+    this.pushChunk(tagBytes(field, 0))
+    this.pushChunk(varintBytes(value))
+  }
+
+  /**
+   * Append a bool field. False is omitted.
+   * @param field - protobuf field number.
+   * @param value - boolean value.
+   */
+  bool(field: number, value: boolean): void {
+    if (value) this.varint(field, 1)
+  }
+
+  /**
+   * Append a little-endian float64 field. Zero is omitted.
+   * @param field - protobuf field number.
+   * @param value - floating-point value.
+   */
+  double(field: number, value: number): void {
+    if (value === 0) return
+    const bytes = new Uint8Array(8)
+    new DataView(bytes.buffer).setFloat64(0, value, true)
+    this.pushChunk(tagBytes(field, 1))
+    this.pushChunk(bytes)
+  }
+
+  /**
+   * Append a nested message. An empty message is omitted.
+   * @param field - protobuf field number.
+   * @param encode - callback writing the nested message fields.
+   */
+  message(field: number, encode: (nested: ProtoWriter) => void): void {
+    const nested = new ProtoWriter()
+    encode(nested)
+    if (nested.totalLength === 0) return
+    this.pushChunk(tagBytes(field, 2))
+    this.pushChunk(varintBytes(nested.totalLength))
+    for (const chunk of nested.chunks) this.pushChunk(chunk)
+  }
+
+  /**
+   * Pack all appended chunks into one contiguous message buffer.
+   * @returns the encoded protobuf bytes.
+   */
+  finish(): Uint8Array {
+    const out = new Uint8Array(this.totalLength)
+    let offset = 0
+    for (const chunk of this.chunks) {
+      out.set(chunk, offset)
+      offset += chunk.length
+    }
+    return out
+  }
 }
 
 /** Append a length-delimited field. */
 export function lengthField(field: number, data: Uint8Array): number[] {
-  return [...tagBytes(field, 2), ...varintBytes(data.length), ...data]
+  const out: number[] = []
+  appendBytes(out, tagBytes(field, 2))
+  appendBytes(out, varintBytes(data.length))
+  appendBytes(out, data)
+  return out
 }
 
 /** Append a string field. An empty string is omitted. */
@@ -50,7 +156,10 @@ export function stringField(field: number, value: string): number[] {
 /** Append a varint field. Zero is omitted. */
 export function varintField(field: number, value: number | bigint): number[] {
   if (value === 0 || value === 0n) return []
-  return [...tagBytes(field, 0), ...varintBytes(value)]
+  const out: number[] = []
+  appendBytes(out, tagBytes(field, 0))
+  appendBytes(out, varintBytes(value))
+  return out
 }
 
 /** Append a bool field. False is omitted. */
@@ -63,7 +172,10 @@ export function doubleField(field: number, value: number): number[] {
   if (value === 0) return []
   const bytes = new Uint8Array(8)
   new DataView(bytes.buffer).setFloat64(0, value, true)
-  return [...tagBytes(field, 1), ...bytes]
+  const out: number[] = []
+  appendBytes(out, tagBytes(field, 1))
+  appendBytes(out, bytes)
+  return out
 }
 
 /** Append a nested message. An empty message is omitted. */

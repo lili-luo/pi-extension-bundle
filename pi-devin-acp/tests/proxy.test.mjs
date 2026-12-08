@@ -7,8 +7,16 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import { encodeConnectFrame, failureForConnect, failureForHttp, takeConnectFrames } from '../lib/proxy/connect.js'
-import { fieldMap, finishMessage, messageField, stringField, stringValue, submessage, varintField, varintValue } from '../lib/proxy/proto.js'
-import { createProxySession, encodeChatRequest, chatModelUid, modelUidFor, parseCliModelCacheTtls } from '../lib/proxy/request.js'
+import { ProtoWriter, fieldMap, finishMessage, messageField, stringField, stringValue, submessage, varintField, varintValue } from '../lib/proxy/proto.js'
+import {
+  buildKeepalivePingBody,
+  chatModelUid,
+  createProxySession,
+  encodeChatRequest,
+  encodeChatRequestDetailed,
+  modelUidFor,
+  parseCliModelCacheTtls,
+} from '../lib/proxy/request.js'
 import { ProxyResponseAssembler, decodeChatDelta, finishForStop } from '../lib/proxy/response.js'
 
 const text = (value) => ({ type: 'text', text: value })
@@ -108,38 +116,155 @@ test('GetChatMessage uses the documented field numbers and scrubs tool schema pr
   assert.equal(Number(varintValue(trajectory, 4)), 14)
 })
 
-test('images ride only on the current turn and history images become a placeholder', async () => {
+test('historical user and tool images stay attached across turns while offloaded images become placeholders', async () => {
   const seen = []
-  const body = await encodeChatRequest({
+  const byId = {
+    'sha256:old1111111111111111': { data: 'data:image/png;base64,OLD', mimeType: 'image/png' },
+    'sha256:new3333333333333333': { data: 'data:image/webp;base64,NEW', mimeType: 'image/webp' },
+  }
+  const { body, retainedImages, evictedImages } = await encodeChatRequestDetailed({
     apiKey: 'key-a',
     version: '',
     platform: 'mac',
     modelUid: 'adaptive',
     resolveImage: async (block) => {
-      seen.push(block.attachment.id)
-      return { data: 'data:image/png;base64,QQQ', mimeType: 'image/png' }
+      const id = block.attachment.attachmentId ?? block.attachment.id
+      seen.push(id)
+      return byId[id]
     },
     options: {
       provider: 'devin',
       model: 'adaptive',
       messages: [
-        { role: 'user', content: [{ type: 'image', attachment: { id: 'old' } }, text('see')] },
-        { role: 'assistant', content: [text('ok')] },
-        { role: 'user', content: [{ type: 'image', attachment: { id: 'new' } }, text('again')] },
+        {
+          role: 'user',
+          content: [
+            {
+              type: 'image',
+              attachment: { attachmentId: 'sha256:old1111111111111111', mediaType: 'image/png', width: 100, height: 100, name: 'old.png' },
+            },
+            text('see'),
+          ],
+        },
+        {
+          role: 'assistant',
+          content: [{ type: 'tool-call', id: 'tc-1', name: 'read_image', arguments: '{}' }],
+        },
+        {
+          role: 'tool',
+          toolCallId: 'tc-1',
+          content: [
+            {
+              type: 'image',
+              attachment: { attachmentId: 'sha256:offloaded2222222222', mediaType: 'image/png', width: 50, height: 50, name: 'off.png' },
+              offloaded: true,
+            },
+            text('tool-note'),
+          ],
+        },
+        {
+          role: 'user',
+          content: [
+            {
+              type: 'image',
+              attachment: { attachmentId: 'sha256:new3333333333333333', mediaType: 'image/webp', width: 200, height: 200, name: 'new.webp' },
+            },
+            text('again'),
+          ],
+        },
+        {
+          role: 'user',
+          content: [
+            { type: 'image', attachment: { id: 'legacy-offloaded' }, offloaded: true },
+            text('legacy'),
+          ],
+        },
       ],
     },
   })
+  assert.equal(retainedImages, 2)
+  assert.equal(evictedImages, 0)
+  assert.deepEqual(seen, ['sha256:old1111111111111111', 'sha256:new3333333333333333'])
   const prompts = (fieldMap(body).get(3) ?? []).map(field => fieldMap(field.bytes))
-  assert.match(stringValue(prompts[0], 3), /\[Image omitted from history\]/)
-  assert.equal(prompts[0].get(10), undefined)
-  assert.equal(prompts[1].get(10), undefined)
-  assert.equal(stringValue(prompts[2], 3), 'again')
-  assert.doesNotMatch(stringValue(prompts[2], 3), /omitted/)
-  const image = submessage(prompts[2], 10)
-  assert.equal(stringValue(image, 1), 'QQQ')
-  assert.equal(stringValue(image, 2), 'image/png')
-  assert.deepEqual(seen, ['new'])
+  assert.equal(stringValue(prompts[0], 3), 'see')
+  assert.doesNotMatch(stringValue(prompts[0], 3), /omitted/)
+  assert.equal(stringValue(submessage(prompts[0], 10), 1), 'OLD')
+  assert.equal(stringValue(submessage(prompts[0], 10), 2), 'image/png')
+  assert.equal(prompts[2].get(10), undefined)
+  assert.match(stringValue(prompts[2], 3), /image omitted to fit request image limits.*off\.png.*sha256:offloaded2222222222/)
+  assert.match(stringValue(prompts[2], 3), /tool-note/)
+  assert.equal(stringValue(prompts[3], 3), 'again')
+  assert.equal(stringValue(submessage(prompts[3], 10), 1), 'NEW')
+  assert.equal(stringValue(submessage(prompts[3], 10), 2), 'image/webp')
+  assert.equal(prompts[4].get(10), undefined)
+  assert.match(stringValue(prompts[4], 3), /\[Image omitted from history\]/)
   assert.equal(stringValue(submessage(fieldMap(body), 1), 2), '3000.16.16')
+})
+
+test('duplicate attachmentId resolves once while monotonic budget evicts oldest occurrences in batches', async () => {
+  let resolveCalls = 0
+  const sharedAttachment = { attachmentId: 'sha256:dup1234567890', mediaType: 'image/png', width: 10, height: 10 }
+  const messages = [
+    { role: 'user', content: [{ type: 'image', attachment: sharedAttachment }, text('one')] },
+    { role: 'assistant', content: [text('ok')] },
+    { role: 'user', content: [{ type: 'image', attachment: sharedAttachment }, text('two')] },
+  ]
+  const resolveImage = async () => {
+    resolveCalls += 1
+    return { data: 'QQQ', mimeType: 'image/png' }
+  }
+  const within = await encodeChatRequestDetailed({
+    apiKey: 'key-a',
+    version: '3000.16.16',
+    platform: 'mac',
+    modelUid: 'swe-2-1-max',
+    resolveImage,
+    imageBudget: { maxImages: 2 },
+    options: { provider: 'devin', model: 'swe-2-1', messages },
+  })
+  assert.equal(resolveCalls, 1)
+  assert.equal(within.retainedImages, 2)
+  assert.equal(within.evictedImages, 0)
+  const promptsWithin = (fieldMap(within.body).get(3) ?? []).map(field => fieldMap(field.bytes))
+  assert.equal(stringValue(submessage(promptsWithin[0], 10), 1), 'QQQ')
+  assert.equal(stringValue(submessage(promptsWithin[2], 10), 1), 'QQQ')
+
+  const evictedByCount = await encodeChatRequestDetailed({
+    apiKey: 'key-a',
+    version: '3000.16.16',
+    platform: 'mac',
+    modelUid: 'swe-2-1-max',
+    resolveImage,
+    imageBudget: { maxImages: 1, countQuantum: 1 },
+    options: { provider: 'devin', model: 'swe-2-1', messages },
+  })
+  assert.equal(evictedByCount.evictedImages, 1)
+  assert.equal(evictedByCount.retainedImages, 1)
+  const promptsEvicted = (fieldMap(evictedByCount.body).get(3) ?? []).map(field => fieldMap(field.bytes))
+  assert.equal(promptsEvicted[0].get(10), undefined)
+  assert.match(stringValue(promptsEvicted[0], 3), /sha256:dup1234567890/)
+  assert.equal(stringValue(submessage(promptsEvicted[2], 10), 1), 'QQQ')
+
+  const mkImg = (id) => ({
+    type: 'image',
+    attachment: { attachmentId: `sha256:${id}`, mediaType: 'image/png', width: 10, height: 10 },
+  })
+  const byteMessages = [
+    { role: 'user', content: [mkImg('a1'), text('first')] },
+    { role: 'assistant', content: [text('ok')] },
+    { role: 'user', content: [mkImg('b2'), mkImg('c3'), text('more')] },
+  ]
+  const evictedByBytes = await encodeChatRequestDetailed({
+    apiKey: 'key-a',
+    version: '3000.16.16',
+    platform: 'mac',
+    modelUid: 'swe-2-1-max',
+    resolveImage: async () => ({ data: 'A'.repeat(50), mimeType: 'image/png' }),
+    imageBudget: { maxImages: 20, maxBytes: 100, byteQuantum: 60 },
+    options: { provider: 'devin', model: 'swe-2-1', messages: byteMessages },
+  })
+  assert.equal(evictedByBytes.evictedImages, 2)
+  assert.equal(evictedByBytes.retainedImages, 1)
 })
 
 test('stop reasons and assembled tool-call deltas match the harness stream', () => {
@@ -270,4 +395,129 @@ test('parseCliModelCacheTtls extracts ping_interval_seconds by model_uid and bas
     'gpt-6-2-astra-medium': 1_680_000,
     'gpt-6-2-astra': 1_680_000,
   })
+})
+
+test('ProtoWriter omits proto3 zero/empty values and encodes non-zero primitives', () => {
+  const empty = new ProtoWriter()
+  empty.string(1, '')
+  empty.varint(2, 0)
+  empty.varint(3, 0n)
+  empty.bool(4, false)
+  empty.double(5, 0)
+  empty.message(6, () => {})
+  assert.equal(empty.finish().length, 0)
+
+  const writer = new ProtoWriter()
+  writer.string(1, 'hello')
+  writer.varint(2, 42)
+  writer.bool(3, true)
+  writer.double(4, 0.5)
+  writer.bytes(5, new Uint8Array([1, 2, 3]))
+  writer.message(6, (nested) => {
+    nested.string(1, 'nested-value')
+  })
+  const decoded = fieldMap(writer.finish())
+  assert.equal(stringValue(decoded, 1), 'hello')
+  assert.equal(Number(varintValue(decoded, 2)), 42)
+  assert.equal(Number(varintValue(decoded, 3)), 1)
+  const doubleBytes = decoded.get(4)?.[0]?.bytes
+  assert.ok(doubleBytes !== undefined)
+  assert.equal(new DataView(doubleBytes.buffer, doubleBytes.byteOffset, 8).getFloat64(0, true), 0.5)
+  assert.deepEqual(Array.from(decoded.get(5)?.[0]?.bytes ?? []), [1, 2, 3])
+  assert.equal(stringValue(submessage(decoded, 6), 1), 'nested-value')
+})
+
+test('encodeChatRequest handles large prompts, tool text, and multiple large images without call-stack overflow', async () => {
+  const systemText = 'S'.repeat(210_000)
+  const toolText = 'T'.repeat(210_000)
+  const imageSpecs = [
+    { id: 'img-1', data: 'A'.repeat(14_000), mimeType: 'image/jpeg' },
+    { id: 'img-2', data: 'B'.repeat(200_000), mimeType: 'image/jpeg' },
+    { id: 'img-3', data: 'C'.repeat(180_000), mimeType: 'image/png' },
+    { id: 'img-4', data: 'D'.repeat(120_000), mimeType: 'image/jpeg' },
+  ]
+  const byId = new Map(imageSpecs.map(spec => [spec.id, spec]))
+  const body = await encodeChatRequest({
+    apiKey: 'key-a',
+    version: '3000.16.16',
+    platform: 'darwin',
+    modelUid: 'swe-2-1-max',
+    resolveImage: async (block) => {
+      const spec = byId.get(block.attachment.id)
+      return spec === undefined ? undefined : { data: spec.data, mimeType: spec.mimeType }
+    },
+    options: {
+      provider: 'devin',
+      model: 'swe-2-1',
+      system: systemText,
+      messages: [
+        { role: 'user', content: [text('draw')] },
+        {
+          role: 'assistant',
+          content: [{ type: 'tool-call', id: 'call-1', name: 'look_design', arguments: '{}' }],
+        },
+        {
+          role: 'tool',
+          toolCallId: 'call-1',
+          content: [
+            text(toolText),
+            ...imageSpecs.map(spec => ({ type: 'image', attachment: { id: spec.id } })),
+          ],
+        },
+      ],
+    },
+  })
+
+  const root = fieldMap(body)
+  assert.equal(stringValue(root, 2), systemText)
+  const prompts = (root.get(3) ?? []).map(field => fieldMap(field.bytes))
+  assert.equal(prompts.length, 3)
+  const toolPrompt = prompts[2]
+  assert.equal(stringValue(toolPrompt, 3), toolText)
+  const encodedImages = (toolPrompt.get(10) ?? []).map(field => fieldMap(field.bytes))
+  assert.equal(encodedImages.length, imageSpecs.length)
+  for (let index = 0; index < imageSpecs.length; index += 1) {
+    assert.equal(stringValue(encodedImages[index], 1), imageSpecs[index].data)
+    assert.equal(stringValue(encodedImages[index], 2), imageSpecs[index].mimeType)
+  }
+})
+
+test('buildKeepalivePingBody preserves exact prefix fields while rotating execution id and capping configuration', async () => {
+  const session = createProxySession()
+  const original = await encodeChatRequest({
+    apiKey: 'key-a',
+    version: '3000.16.16',
+    platform: 'darwin',
+    modelUid: 'swe-2-1-max',
+    session,
+    resolveImage: async () => ({ data: 'QQQ', mimeType: 'image/png' }),
+    options: {
+      provider: 'devin',
+      model: 'swe-2-1',
+      system: 'Stay concise.',
+      tools: [{ name: 'read', description: 'Read a file.', parameters: { type: 'object', properties: { path: { type: 'string' } } } }],
+      messages: [
+        { id: 'm1', role: 'user', content: [{ type: 'image', attachment: { attachmentId: 'sha256:k1', width: 10, height: 10 } }, text('inspect')] },
+      ],
+    },
+  })
+
+  const pingBody = buildKeepalivePingBody(original)
+  const origRoot = fieldMap(original)
+  const pingRoot = fieldMap(pingBody)
+  assert.notEqual(stringValue(origRoot, 22), stringValue(pingRoot, 22), 'execution_id rotates per keepalive ping')
+  assert.equal(Number(varintValue(submessage(pingRoot, 8), 2)), 1, 'max_tokens is capped at 1')
+  assert.equal(Number(varintValue(submessage(pingRoot, 8), 3)), 1, 'max_newlines is capped at 1')
+  assert.deepEqual(pingRoot.get(1)?.[0]?.bytes, origRoot.get(1)?.[0]?.bytes)
+  assert.equal(stringValue(pingRoot, 2), stringValue(origRoot, 2))
+  assert.deepEqual(pingRoot.get(3)?.map(f => f.bytes), origRoot.get(3)?.map(f => f.bytes))
+  assert.deepEqual(pingRoot.get(10)?.map(f => f.bytes), origRoot.get(10)?.map(f => f.bytes))
+  assert.deepEqual(pingRoot.get(15)?.[0]?.bytes, origRoot.get(15)?.[0]?.bytes)
+  assert.equal(stringValue(pingRoot, 16), stringValue(origRoot, 16))
+  assert.equal(stringValue(pingRoot, 21), stringValue(origRoot, 21))
+
+  const fullCfgPing = buildKeepalivePingBody(original, null)
+  const fullCfgRoot = fieldMap(fullCfgPing)
+  assert.notEqual(stringValue(origRoot, 22), stringValue(fullCfgRoot, 22))
+  assert.equal(Number(varintValue(submessage(fullCfgRoot, 8), 2)), 128_000, 'fallback preserves original configuration')
 })

@@ -57,7 +57,7 @@ function writeKey(home, accountId, key) {
 
 const account = (id, extra = {}) => ({ id, displayName: '', enabled: true, visibleModels: [], priority: 1, weight: 1, ...extra })
 
-function makeRuntime({ home = freshHome(), accounts = [account('a')], env = {}, spawnTerminal, isSubagentSession, onSpawn, command, runCommand, fetchProxy, fetchProto, ...overrides } = {}) {
+function makeRuntime({ home = freshHome(), accounts = [account('a')], env = {}, spawnTerminal, isSubagentSession, availableMemory, keepaliveTiming, resolveImage, onSpawn, command, runCommand, fetchProxy, fetchProto, ...overrides } = {}) {
   const configuredCommand = command === undefined ? process.execPath : command()
   const config = {
     provider: 'devin', displayName: '', modelDisplayNames: {}, command: configuredCommand, env: {}, home,
@@ -77,8 +77,10 @@ function makeRuntime({ home = freshHome(), accounts = [account('a')], env = {}, 
     },
     ...spawnTerminal !== undefined ? { spawnTerminal } : {},
     ...isSubagentSession !== undefined ? { isSubagentSession } : {},
+    ...availableMemory !== undefined ? { availableMemory } : {},
+    ...keepaliveTiming !== undefined ? { keepaliveTiming } : {},
     runCommand: runCommand ?? (async (argv) => ({ code: 0, stdout: argv.includes('--version') ? 'devin 3000.14.30821 (abc)' : 'Logged in as tester@example.com', stderr: '' })),
-    resolveImage: async () => undefined,
+    resolveImage: resolveImage ?? (async () => undefined),
     log: { info: message => agentLog.push(message), warn: message => agentLog.push(message) },
     onModelsChanged: () => undefined,
     ...fetchProxy !== undefined ? { fetchProxy } : {},
@@ -897,6 +899,464 @@ test('proxy mode reuses sticky session identity across steps and cacheStatus com
     })
     assert.equal(fallback.ttlMs, 300_000)
     assert.equal(fallback.source, 'default')
+  } finally {
+    await runtime.dispose()
+  }
+})
+
+test('proxy mode pins each session to one sticky account and balances concurrent sessions across equal-priority accounts', async () => {
+  const { encodeConnectFrame, takeConnectFrames } = await import('../lib/proxy/connect.js')
+  const { fieldMap, finishMessage, messageField, stringField, stringValue, submessage, varintField } = await import('../lib/proxy/proto.js')
+  const home = freshHome()
+  const calls = []
+  const { runtime } = makeRuntime({
+    home,
+    accounts: [account('a'), account('b')],
+    fetchProxy: async (_url, init) => {
+      const [frame] = takeConnectFrames({ bytes: Uint8Array.from(init.body) })
+      const msg = fieldMap(frame.body)
+      calls.push({
+        auth: init.headers.authorization,
+        fingerprint: stringValue(submessage(msg, 1), 31),
+        trajectoryId: stringValue(submessage(msg, 15), 1),
+        cascadeId: stringValue(msg, 16),
+      })
+      async function* stream() {
+        yield encodeConnectFrame(finishMessage([
+          ...stringField(3, 'ok'),
+          ...messageField(7, (into) => { into.push(...varintField(2, 5), ...varintField(3, 4)) }),
+        ]))
+        yield Buffer.from([0x02, 0, 0, 0, 2, 0x7b, 0x7d])
+      }
+      return { status: 200, stream: stream() }
+    },
+  })
+  writeKey(home, 'a', 'key-a')
+  writeKey(home, 'b', 'key-b')
+  runtime.configure({ engineMode: 'proxy' })
+  try {
+    await collect(runtime.stream({ provider: 'devin', model: 'swe-2-high', sessionId: 'sess-1', messages: [userMessage('s1-1')] }))
+    await collect(runtime.stream({ provider: 'devin', model: 'swe-2-high', sessionId: 'sess-2', messages: [userMessage('s2-1')] }))
+    await collect(runtime.stream({ provider: 'devin', model: 'swe-2-high', sessionId: 'sess-1', messages: [userMessage('s1-1'), { role: 'assistant', content: [{ type: 'text', text: 'ok' }] }, userMessage('s1-2')] }))
+    await collect(runtime.stream({ provider: 'devin', model: 'swe-2-high', sessionId: 'sess-2', messages: [userMessage('s2-1'), { role: 'assistant', content: [{ type: 'text', text: 'ok' }] }, userMessage('s2-2')] }))
+
+    assert.equal(calls.length, 4)
+    assert.equal(calls[0].auth, 'Basic key-a-key-a')
+    assert.equal(calls[1].auth, 'Basic key-b-key-b')
+    assert.equal(calls[2].auth, 'Basic key-a-key-a')
+    assert.equal(calls[3].auth, 'Basic key-b-key-b')
+    assert.equal(calls[0].fingerprint, calls[2].fingerprint)
+    assert.equal(calls[0].trajectoryId, calls[2].trajectoryId)
+    assert.equal(calls[0].cascadeId, calls[2].cascadeId)
+    assert.equal(calls[1].fingerprint, calls[3].fingerprint)
+    assert.equal(calls[1].trajectoryId, calls[3].trajectoryId)
+    assert.equal(calls[1].cascadeId, calls[3].cascadeId)
+  } finally {
+    await runtime.dispose()
+  }
+})
+
+test('proxy mode evicts oldest images monotonically on HTTP 413 and too-many-images without cooling the account', async () => {
+  const { encodeConnectFrame, takeConnectFrames } = await import('../lib/proxy/connect.js')
+  const { fieldMap, finishMessage, messageField, stringField, varintField } = await import('../lib/proxy/proto.js')
+  const home = freshHome()
+  let mode = 'http413'
+  const imageCountsPerCall = []
+  const { runtime } = makeRuntime({
+    home,
+    resolveImage: async () => ({ data: 'QQQ', mimeType: 'image/png' }),
+    fetchProxy: async (_url, init) => {
+      const [frame] = takeConnectFrames({ bytes: Uint8Array.from(init.body) })
+      const msg = fieldMap(frame.body)
+      const count = (msg.get(3) ?? []).reduce((sum, f) => sum + (fieldMap(f.bytes).get(10)?.length ?? 0), 0)
+      imageCountsPerCall.push(count)
+      if (count > 1) {
+        if (mode === 'http413') {
+          return { status: 413, bytes: Buffer.from(JSON.stringify({ code: 'invalid_argument', message: 'request entity too large' })) }
+        }
+        async function* errStream() {
+          const err = Buffer.from(JSON.stringify({ error: { code: 'invalid_argument', message: 'too many images in request' } }))
+          const frameBytes = Buffer.alloc(5 + err.length)
+          frameBytes[0] = 0x02
+          frameBytes.writeUInt32BE(err.length, 1)
+          err.copy(frameBytes, 5)
+          yield frameBytes
+        }
+        return { status: 200, stream: errStream() }
+      }
+      async function* stream() {
+        yield encodeConnectFrame(finishMessage([
+          ...stringField(3, 'evicted-ok'),
+          ...messageField(7, (into) => { into.push(...varintField(2, 5), ...varintField(3, 3)) }),
+        ]))
+        yield Buffer.from([0x02, 0, 0, 0, 2, 0x7b, 0x7d])
+      }
+      return { status: 200, stream: stream() }
+    },
+  })
+  writeKey(home, 'a', 'key-a')
+  runtime.configure({ engineMode: 'proxy' })
+  const img = (id) => ({
+    type: 'image',
+    attachment: { attachmentId: `sha256:${id}`, width: 10, height: 10 },
+  })
+  const messages = [
+    { id: 'u1', role: 'user', content: [img('i1'), { type: 'text', text: 'one' }] },
+    { id: 'a1', role: 'assistant', content: [{ type: 'text', text: 'ok' }] },
+    { id: 'u2', role: 'user', content: [img('i2'), img('i3'), { type: 'text', text: 'two' }] },
+  ]
+  try {
+    const chunks1 = await collect(runtime.stream({ provider: 'devin', model: 'swe-2-high', sessionId: 'sess-img-limit-1', messages }))
+    assert.equal(chunks1.at(-1).reason.kind, 'stop')
+    assert.deepEqual(imageCountsPerCall, [3, 1])
+    assert.equal(runtime.accounts()[0].cooldown, undefined)
+
+    // Subsequent step keeps the monotonic eviction boundary and does not re-send previously evicted images.
+    const nextChunks = await collect(runtime.stream({
+      provider: 'devin',
+      model: 'swe-2-high',
+      sessionId: 'sess-img-limit-1',
+      messages: [...messages, { id: 'a2', role: 'assistant', content: [{ type: 'text', text: 'evicted-ok' }] }, userMessage('follow-up', 'u3')],
+    }))
+    assert.equal(nextChunks.at(-1).reason.kind, 'stop')
+    assert.equal(imageCountsPerCall.at(-1), 1)
+
+    mode = 'connect-too-many-images'
+    imageCountsPerCall.length = 0
+    const chunks2 = await collect(runtime.stream({ provider: 'devin', model: 'swe-2-high', sessionId: 'sess-img-limit-2', messages }))
+    assert.equal(chunks2.at(-1).reason.kind, 'stop')
+    assert.deepEqual(imageCountsPerCall, [3, 1])
+    assert.equal(runtime.accounts()[0].cooldown, undefined)
+  } finally {
+    await runtime.dispose()
+  }
+})
+
+test('proxy mode does not retry image eviction when no images remain attached', async () => {
+  const home = freshHome()
+  let calls = 0
+  const { runtime } = makeRuntime({
+    home,
+    fetchProxy: async () => {
+      calls += 1
+      return {
+        status: 413,
+        bytes: Buffer.from(JSON.stringify({ code: 'invalid_argument', message: 'too many images' })),
+      }
+    },
+  })
+  writeKey(home, 'a', 'key-a')
+  runtime.configure({ engineMode: 'proxy' })
+  try {
+    const chunks = await collect(runtime.stream({
+      provider: 'devin',
+      model: 'swe-2-high',
+      sessionId: 'sess-no-img-413',
+      messages: [userMessage('text only')],
+    }))
+    const terminal = chunks.at(-1)
+    assert.equal(calls, 1)
+    assert.equal(terminal.type, 'finish')
+    assert.equal(terminal.reason.kind, 'error')
+  } finally {
+    await runtime.dispose()
+  }
+})
+
+test('proxy mode preserves sticky session identity across >60s in-flight streams and low-memory sweeps, and drops one-shot title sessions', async () => {
+  const { encodeConnectFrame, takeConnectFrames } = await import('../lib/proxy/connect.js')
+  const { fieldMap, finishMessage, messageField, stringField, stringValue, submessage, varintField } = await import('../lib/proxy/proto.js')
+  const { CLI_MODEL_CONFIGS_PATH } = await import('../lib/proxy/request.js')
+  const home = freshHome()
+  const calls = []
+  let releaseStep1
+  const step1InStream = new Promise((resolve) => { releaseStep1 = resolve })
+  let step1Continue
+  const allowStep1Finish = new Promise((resolve) => { step1Continue = resolve })
+
+  const configsPayload = finishMessage([
+    ...messageField(1, (cfg) => {
+      cfg.push(
+        ...stringField(22, 'swe-2-1-medium'),
+        ...messageField(23, (info) => { info.push(...stringField(23, 'swe-2-1')) }),
+        ...messageField(35, (traits) => {
+          traits.push(...messageField(1, (ka) => { ka.push(...varintField(2, 1680), ...varintField(3, 2)) }))
+        }),
+      )
+    }),
+  ])
+
+  const { runtime } = makeRuntime({
+    home,
+    idleSessionTtlMs: 480_000,
+    availableMemory: () => 98 * 1024 * 1024,
+    fetchProto: async (url) => (url.endsWith(CLI_MODEL_CONFIGS_PATH) ? { status: 200, body: configsPayload } : { status: 404 }),
+    fetchProxy: async (_url, init) => {
+      const [frame] = takeConnectFrames({ bytes: Uint8Array.from(init.body) })
+      const msg = fieldMap(frame.body)
+      calls.push({
+        auth: init.headers.authorization,
+        fingerprint: stringValue(submessage(msg, 1), 31),
+        trajectoryId: stringValue(submessage(msg, 15), 1),
+        cascadeId: stringValue(msg, 16),
+      })
+      const callIndex = calls.length
+      async function* stream() {
+        yield encodeConnectFrame(finishMessage([
+          ...stringField(3, `reply-${callIndex}`),
+        ]))
+        if (callIndex === 1) {
+          releaseStep1()
+          await allowStep1Finish
+        }
+        yield encodeConnectFrame(finishMessage([
+          ...messageField(7, (into) => { into.push(...varintField(2, 10), ...varintField(3, 5)) }),
+        ]))
+        yield Buffer.from([0x02, 0, 0, 0, 2, 0x7b, 0x7d])
+      }
+      return { status: 200, stream: stream() }
+    },
+  })
+  writeKey(home, 'a', 'key-a')
+  runtime.configure({ engineMode: 'proxy' })
+  try {
+    await runtime.refreshModelCacheTtls(true)
+
+    const msg1 = userMessage('step 1', 'id-1')
+    const step1Task = collect(runtime.stream({ provider: 'devin', model: 'swe-2-1', sessionId: 'sess-long', messages: [msg1] }))
+    await step1InStream
+
+    const entry = runtime.proxySessions.get('main:sess-long')
+    assert.ok(entry)
+    assert.equal(entry.inFlight, 1)
+    entry.lastUsed = Date.now() - 180_000
+    runtime.sweep()
+    assert.equal(runtime.proxySessions.has('main:sess-long'), true, 'in-flight proxy session survives sweep even when started >60s ago')
+
+    const beforeFinish = Date.now() - 1
+    step1Continue()
+    await step1Task
+    assert.equal(entry.inFlight, 0)
+    assert.ok(entry.lastUsed >= beforeFinish, 'lastUsed refreshes when the stream finishes')
+
+    entry.lastUsed = Date.now() - 240_000
+    runtime.sweep()
+    assert.equal(runtime.proxySessions.has('main:sess-long'), true)
+
+    entry.lastUsed = Date.now() - 600_000
+    runtime.sweep()
+    assert.equal(runtime.proxySessions.has('main:sess-long'), true)
+
+    await collect(runtime.stream({
+      provider: 'devin',
+      model: 'swe-2-1',
+      sessionId: 'sess-long',
+      messages: [msg1, { id: 'id-2', role: 'assistant', content: [{ type: 'text', text: 'reply-1' }] }, userMessage('step 2', 'id-3')],
+    }))
+    assert.equal(calls.length, 2)
+    assert.equal(calls[0].auth, calls[1].auth)
+    assert.equal(calls[0].fingerprint, calls[1].fingerprint)
+    assert.equal(calls[0].trajectoryId, calls[1].trajectoryId)
+    assert.equal(calls[0].cascadeId, calls[1].cascadeId)
+
+    await collect(runtime.stream({ provider: 'devin', model: 'swe-2-1', purpose: 'title', sessionId: 'sess-long', messages: [userMessage('title')] }))
+    await collect(runtime.stream({ provider: 'devin', model: 'swe-2-1', messages: [userMessage('ephemeral')] }))
+    assert.equal(runtime.proxySessions.size, 1)
+    assert.equal(runtime.proxySessions.has('main:sess-long'), true)
+
+    runtime.proxySessions.get('main:sess-long').lastUsed = Date.now() - 1_700_000
+    runtime.sweep()
+    assert.equal(runtime.proxySessions.has('main:sess-long'), false)
+  } finally {
+    await runtime.dispose()
+  }
+
+  const shortHome = freshHome()
+  writeKey(shortHome, 'a', 'key-a')
+  const { runtime: shortRuntime } = makeRuntime({
+    home: shortHome,
+    idleSessionTtlMs: 25,
+    fetchProxy: async () => ({
+      status: 200,
+      stream: (async function* () {
+        yield encodeConnectFrame(finishMessage([
+          ...stringField(3, 'ok'),
+          ...messageField(7, (into) => { into.push(...varintField(2, 2), ...varintField(3, 1)) }),
+        ]))
+        yield Buffer.from([0x02, 0, 0, 0, 2, 0x7b, 0x7d])
+      })(),
+    }),
+  })
+  shortRuntime.configure({ engineMode: 'proxy' })
+  try {
+    await collect(shortRuntime.stream({ provider: 'devin', model: 'swe-2-1', sessionId: 'sess-short', messages: [userMessage('hi')] }))
+    assert.equal(shortRuntime.proxySessions.has('main:sess-short'), true)
+    await new Promise(resolve => setTimeout(resolve, 40))
+    shortRuntime.sweep()
+    assert.equal(shortRuntime.proxySessions.has('main:sess-short'), false)
+  } finally {
+    await shortRuntime.dispose()
+  }
+})
+
+test('proxy mode background keepalive renews prompt cache at TTL - leadMs without changing session turns and stops when turned off', async () => {
+  const { encodeConnectFrame, takeConnectFrames } = await import('../lib/proxy/connect.js')
+  const { fieldMap, finishMessage, messageField, stringField, submessage, varintField, varintValue } = await import('../lib/proxy/proto.js')
+  const { CLI_MODEL_CONFIGS_PATH } = await import('../lib/proxy/request.js')
+  const home = freshHome()
+  const requestsLog = []
+  const configsPayload = finishMessage([
+    ...messageField(1, (cfg) => {
+      cfg.push(
+        ...stringField(22, 'swe-2-1-medium'),
+        ...messageField(23, (info) => { info.push(...stringField(23, 'swe-2-1')) }),
+        ...messageField(35, (traits) => {
+          traits.push(...messageField(1, (ka) => { ka.push(...varintField(2, 1)) }))
+        }),
+      )
+    }),
+  ])
+
+  const { runtime } = makeRuntime({
+    home,
+    keepaliveTiming: { leadMs: 950, minIntervalMs: 15, minContextTokens: 100, maxSessions: 2 },
+    fetchProto: async (url) => (url.endsWith(CLI_MODEL_CONFIGS_PATH) ? { status: 200, body: configsPayload } : { status: 404 }),
+    fetchProxy: async (_url, init) => {
+      const [frame] = takeConnectFrames({ bytes: Uint8Array.from(init.body) })
+      const msg = fieldMap(frame.body)
+      const maxTokens = Number(varintValue(submessage(msg, 8), 2))
+      requestsLog.push({ maxTokens, cascadeId: msg.get(16)?.[0]?.bytes?.toString() })
+      const isPing = maxTokens === 1
+      async function* stream() {
+        yield encodeConnectFrame(finishMessage([
+          ...stringField(3, isPing ? 'p' : 'full-reply'),
+          ...messageField(7, (into) => {
+            into.push(...varintField(2, isPing ? 2 : 120), ...varintField(3, isPing ? 1 : 20), ...varintField(5, isPing ? 120 : 0))
+          }),
+        ]))
+        yield Buffer.from([0x02, 0, 0, 0, 2, 0x7b, 0x7d])
+      }
+      return { status: 200, stream: stream() }
+    },
+  })
+  writeKey(home, 'a', 'key-a')
+  runtime.configure({ engineMode: 'proxy', cacheKeepalive: 'always' })
+  try {
+    await runtime.refreshModelCacheTtls(true)
+    await collect(runtime.stream({ provider: 'devin', model: 'swe-2-1', sessionId: 'sess-ka', messages: [userMessage('hello')] }))
+    const initialCache = runtime.cacheStatus('sess-ka')
+    assert.ok(initialCache)
+    assert.equal(initialCache.keepalive, true)
+    assert.equal(initialCache.pings, undefined)
+
+    await new Promise(resolve => setTimeout(resolve, 180))
+    const pingCalls = requestsLog.filter(r => r.maxTokens === 1)
+    assert.ok(pingCalls.length >= 2, `expected >=2 keepalive pings, got ${pingCalls.length}`)
+    assert.equal(runtime.usage('sess-ka').turns, 1, 'keepalive pings never increment user turn count')
+    const renewedCache = runtime.cacheStatus('sess-ka')
+    assert.ok(renewedCache)
+    assert.equal(renewedCache.keepalive, true)
+    assert.ok((renewedCache.pings ?? 0) >= 2)
+    assert.ok(Date.parse(renewedCache.expiresAt) > Date.parse(initialCache.expiresAt))
+
+    runtime.configure({ cacheKeepalive: 'off' })
+    const afterOff = runtime.cacheStatus('sess-ka')
+    assert.equal(afterOff.keepalive, undefined)
+    const countAtOff = requestsLog.length
+    await new Promise(resolve => setTimeout(resolve, 90))
+    assert.equal(requestsLog.length, countAtOff, 'no pings fire once keepalive is turned off')
+  } finally {
+    await runtime.dispose()
+  }
+})
+
+test('proxy keepalive enforces minContextTokens, maxSessions, cache-miss stop, and max_tokens=1 fallback', async () => {
+  const { encodeConnectFrame, takeConnectFrames } = await import('../lib/proxy/connect.js')
+  const { fieldMap, finishMessage, messageField, stringField, submessage, varintField, varintValue } = await import('../lib/proxy/proto.js')
+  const { CLI_MODEL_CONFIGS_PATH } = await import('../lib/proxy/request.js')
+  const home = freshHome()
+  let failMaxTokens1 = false
+  let missCacheOnPing = false
+  const pingEvents = []
+  const configsPayload = finishMessage([
+    ...messageField(1, (cfg) => {
+      cfg.push(
+        ...stringField(22, 'swe-2-1-medium'),
+        ...messageField(23, (info) => { info.push(...stringField(23, 'swe-2-1')) }),
+        ...messageField(35, (traits) => {
+          traits.push(...messageField(1, (ka) => { ka.push(...varintField(2, 1)) }))
+        }),
+      )
+    }),
+  ])
+
+  const { runtime } = makeRuntime({
+    home,
+    keepaliveTiming: { leadMs: 960, minIntervalMs: 15, minContextTokens: 100, maxSessions: 2 },
+    fetchProto: async (url) => (url.endsWith(CLI_MODEL_CONFIGS_PATH) ? { status: 200, body: configsPayload } : { status: 404 }),
+    fetchProxy: async (_url, init) => {
+      const [frame] = takeConnectFrames({ bytes: Uint8Array.from(init.body) })
+      const msg = fieldMap(frame.body)
+      const maxTokens = Number(varintValue(submessage(msg, 8), 2))
+      const firstText = stringValueOrEmpty(fieldMap(msg.get(3)[0].bytes), 3)
+      if (maxTokens === 1 || pingEvents.length > 0 || (failMaxTokens1 && maxTokens === 128_000 && firstText === 'fallback')) {
+        if (maxTokens === 1 && failMaxTokens1) {
+          pingEvents.push({ session: firstText, maxTokens, rejected: true })
+          return { status: 400, bytes: Buffer.from(JSON.stringify({ code: 'invalid_argument', message: 'max_tokens too small' })) }
+        }
+      }
+      const isPingCall = maxTokens === 1 || (failMaxTokens1 && firstText === 'fallback' && pingEvents.some(e => e.rejected))
+      if (isPingCall) pingEvents.push({ session: firstText, maxTokens })
+      async function* stream() {
+        const inputCount = firstText === 'small' ? 50 : (isPingCall ? (missCacheOnPing ? 120 : 2) : 120)
+        const cacheRead = isPingCall ? (missCacheOnPing ? 0 : 120) : 0
+        yield encodeConnectFrame(finishMessage([
+          ...stringField(3, 'ok'),
+          ...messageField(7, (into) => {
+            into.push(...varintField(2, inputCount), ...varintField(3, 5), ...(cacheRead > 0 ? varintField(5, cacheRead) : []))
+          }),
+        ]))
+        yield Buffer.from([0x02, 0, 0, 0, 2, 0x7b, 0x7d])
+      }
+      return { status: 200, stream: stream() }
+    },
+  })
+  function stringValueOrEmpty(m, f) {
+    const b = m.get(f)?.[0]?.bytes
+    return b ? Buffer.from(b).toString('utf8') : ''
+  }
+
+  writeKey(home, 'a', 'key-a')
+  runtime.configure({ engineMode: 'proxy', cacheKeepalive: 'always' })
+  try {
+    await runtime.refreshModelCacheTtls(true)
+    await collect(runtime.stream({ provider: 'devin', model: 'swe-2-1', sessionId: 'sess-small', messages: [userMessage('small')] }))
+    assert.equal(runtime.cacheStatus('sess-small').keepalive, undefined, 'below minContextTokens does not arm keepalive')
+
+    await collect(runtime.stream({ provider: 'devin', model: 'swe-2-1', sessionId: 'sess-1', messages: [userMessage('s1')] }))
+    await new Promise(resolve => setTimeout(resolve, 5))
+    await collect(runtime.stream({ provider: 'devin', model: 'swe-2-1', sessionId: 'sess-2', messages: [userMessage('s2')] }))
+    await new Promise(resolve => setTimeout(resolve, 5))
+    await collect(runtime.stream({ provider: 'devin', model: 'swe-2-1', sessionId: 'sess-3', messages: [userMessage('s3')] }))
+
+    assert.equal(runtime.cacheStatus('sess-1').keepalive, undefined, 'oldest session keepalive evicted above maxSessions=2')
+    assert.equal(runtime.cacheStatus('sess-2').keepalive, true)
+    assert.equal(runtime.cacheStatus('sess-3').keepalive, true)
+
+    missCacheOnPing = true
+    await new Promise(resolve => setTimeout(resolve, 80))
+    assert.equal(runtime.cacheStatus('sess-2').keepalive, undefined)
+    assert.equal(runtime.cacheStatus('sess-3').keepalive, undefined)
+    assert.equal(runtime.accounts()[0].cooldown, undefined)
+
+    missCacheOnPing = false
+    failMaxTokens1 = true
+    pingEvents.length = 0
+    await collect(runtime.stream({ provider: 'devin', model: 'swe-2-1', sessionId: 'sess-fb', messages: [userMessage('fallback')] }))
+    await new Promise(resolve => setTimeout(resolve, 80))
+    assert.ok(pingEvents.some(e => e.maxTokens === 1 && e.rejected), 'tried max_tokens=1 first')
+    assert.ok(pingEvents.some(e => e.maxTokens === 128_000), 'retried with original max_tokens on CLIENT error')
+    assert.ok((runtime.cacheStatus('sess-fb').pings ?? 0) >= 1)
   } finally {
     await runtime.dispose()
   }

@@ -1,7 +1,7 @@
 /**
  * Small async primitives shared by the adapter: deferred values, an
  * unbounded event queue with abortable waits, and a keyed mutex.
- * @module dsh-llm-antigravity-acp/util
+ * @module pi-devin-acp/util
  */
 
 import { createHash } from 'node:crypto'
@@ -116,6 +116,15 @@ export class KeyedMutex {
       release()
       if (this.tails.get(key) === tail) this.tails.delete(key)
     }
+  }
+
+  /**
+   * Whether a lock is currently held or queued for one key.
+   * @param key - lock key.
+   * @returns true while an active holder or waiter exists.
+   */
+  isLocked(key: string): boolean {
+    return this.tails.has(key)
   }
 }
 

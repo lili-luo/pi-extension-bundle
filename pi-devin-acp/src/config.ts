@@ -36,6 +36,13 @@ export const ENGINE_MODES = ['native', 'proxy'] as const
 /** One engine mode. */
 export type EngineMode = (typeof ENGINE_MODES)[number]
 
+/** Proxy prompt-cache keepalive retention options. */
+export const CACHE_KEEPALIVE_MODES = ['off', '30m', '2h', 'always'] as const
+/** One proxy prompt-cache keepalive mode. */
+export type CacheKeepaliveMode = (typeof CACHE_KEEPALIVE_MODES)[number]
+/** Default proxy prompt-cache keepalive window. */
+export const DEFAULT_CACHE_KEEPALIVE: CacheKeepaliveMode = '30m'
+
 /** One declared Devin account of the pool. */
 export interface AccountProfile {
   /** Directory key under `<home>/accounts`; empty asks the pool to assign one and save it back. */
@@ -58,6 +65,10 @@ export const CUSTOM_FUSION_PREFIX = 'custom-fusion-'
 export const DEFAULT_MAX_SIDEKICK_STEPS = 0
 export const MAX_FUSION_PRESETS = 32
 export const MAX_SIDEKICK_PROMPT_CHARS = 1000
+export const DEFAULT_PROXY_MAX_IMAGES = 20
+export const DEFAULT_PROXY_MAX_IMAGE_BYTES = 20 * 1024 * 1024
+export const DEFAULT_PROXY_IMAGE_OFFLOAD_COUNT_QUANTUM = 5
+export const DEFAULT_PROXY_IMAGE_OFFLOAD_BYTE_QUANTUM = 4 * 1024 * 1024
 const CUSTOM_FUSION_RE = /^custom-fusion-[a-z0-9][a-z0-9._-]{0,63}$/
 
 /** One custom Lead + Sidekick Fusion pairing (active in proxy mode). */
@@ -130,6 +141,8 @@ export interface Config {
   configVersion: number
   /** Inference path (`native` or `proxy`). */
   engineMode: EngineMode
+  /** Proxy prompt-cache keepalive budget while idle (`off`, `30m`, `2h`, `always`). */
+  cacheKeepalive: CacheKeepaliveMode
   /** Fallback session mode used when a request carries no sandbox/approval snapshot. */
   defaultMode: ModeSelector
   /** Policy for `session/request_permission` when a request carries no sandbox/approval snapshot. */
@@ -140,6 +153,14 @@ export interface Config {
   visibleModels: string[]
   /** User-defined Lead + Sidekick Fusion presets (proxy mode). */
   fusionPresets: FusionPreset[]
+  /** Maximum retained images in one proxy request before triggering batch eviction. */
+  proxyMaxImages?: number
+  /** Maximum aggregate base64 image payload bytes in one proxy request before triggering batch eviction. */
+  proxyMaxImageBytes?: number
+  /** Count quantum when evicting excess historical proxy request images. */
+  proxyImageOffloadCountQuantum?: number
+  /** Byte quantum when evicting excess historical proxy request images. */
+  proxyImageOffloadByteQuantum?: number
   /** Whether plan quota is read from the Devin seat-management endpoint. */
   quotaEnabled: boolean
   /** Quota cache TTL in milliseconds. */
@@ -297,6 +318,7 @@ export function defaultConfig(): Config {
     accounts: [],
     configVersion: 0,
     engineMode: 'native',
+    cacheKeepalive: DEFAULT_CACHE_KEEPALIVE,
     defaultMode: 'auto',
     permissionPolicy: 'auto-allow',
     contextWindow: 0,
@@ -345,11 +367,16 @@ export function validateConfig(raw: unknown): Config {
     accounts: rawAccounts,
     configVersion: intInRange(rec.configVersion, 0, Number.MAX_SAFE_INTEGER, base.configVersion),
     engineMode,
+    cacheKeepalive: asCacheKeepaliveMode(rec.cacheKeepalive) ?? base.cacheKeepalive,
     defaultMode: asModeSelector(rec.defaultMode) ?? base.defaultMode,
     permissionPolicy: asPermissionPolicy(rec.permissionPolicy) ?? base.permissionPolicy,
     contextWindow: intInRange(rec.contextWindow, 0, 2_097_152, base.contextWindow),
     visibleModels: stringArray(rec.visibleModels),
     fusionPresets: rawFusionPresets,
+    ...(typeof rec.proxyMaxImages === 'number' ? { proxyMaxImages: intInRange(rec.proxyMaxImages, 1, 1000, DEFAULT_PROXY_MAX_IMAGES) } : {}),
+    ...(typeof rec.proxyMaxImageBytes === 'number' ? { proxyMaxImageBytes: intInRange(rec.proxyMaxImageBytes, 1024, 512 * 1024 * 1024, DEFAULT_PROXY_MAX_IMAGE_BYTES) } : {}),
+    ...(typeof rec.proxyImageOffloadCountQuantum === 'number' ? { proxyImageOffloadCountQuantum: intInRange(rec.proxyImageOffloadCountQuantum, 1, 1000, DEFAULT_PROXY_IMAGE_OFFLOAD_COUNT_QUANTUM) } : {}),
+    ...(typeof rec.proxyImageOffloadByteQuantum === 'number' ? { proxyImageOffloadByteQuantum: intInRange(rec.proxyImageOffloadByteQuantum, 1024, 512 * 1024 * 1024, DEFAULT_PROXY_IMAGE_OFFLOAD_BYTE_QUANTUM) } : {}),
     quotaEnabled: booleanValue(rec.quotaEnabled, base.quotaEnabled),
     quotaRefreshMs: intInRange(rec.quotaRefreshMs, 5_000, 86_400_000, base.quotaRefreshMs),
     maxLiveSessions: intInRange(rec.maxLiveSessions, 1, 64, base.maxLiveSessions),
@@ -697,6 +724,31 @@ export function asPermissionPolicy(value: unknown): PermissionPolicy | undefined
  */
 export function asEngineMode(value: unknown): EngineMode | undefined {
   return typeof value === 'string' && (ENGINE_MODES as readonly string[]).includes(value) ? (value as EngineMode) : undefined
+}
+
+/**
+ * Narrow an arbitrary id to a cache keepalive mode.
+ * @param value - requested keepalive mode.
+ * @returns the mode, or undefined when invalid.
+ */
+export function asCacheKeepaliveMode(value: unknown): CacheKeepaliveMode | undefined {
+  return typeof value === 'string' && (CACHE_KEEPALIVE_MODES as readonly string[]).includes(value)
+    ? (value as CacheKeepaliveMode)
+    : undefined
+}
+
+/**
+ * Convert a {@link CacheKeepaliveMode} into a maximum idle keepalive duration in milliseconds.
+ * @param mode - keepalive mode.
+ * @returns idle budget in ms (`0` when off, `Infinity` when always).
+ */
+export function cacheKeepaliveBudgetMs(mode: CacheKeepaliveMode): number {
+  switch (mode) {
+    case 'off': return 0
+    case '30m': return 30 * 60_000
+    case '2h': return 2 * 60 * 60_000
+    case 'always': return Number.POSITIVE_INFINITY
+  }
 }
 
 /**
