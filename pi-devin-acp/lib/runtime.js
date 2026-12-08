@@ -2200,7 +2200,7 @@ export class DevinRuntime {
           active.pendingToolCallIds = []
         }
 
-        const atStepLimit = active.steps >= spec.maxSidekickSteps
+        const atStepLimit = spec.maxSidekickSteps > 0 && active.steps >= spec.maxSidekickSteps
         if (atStepLimit) {
           active.messages.push(fusionUserMessage('Sidekick step limit reached. Do not invoke any tools; return a concise summary of findings, edits, and remaining checks for the Lead model now.'))
         }

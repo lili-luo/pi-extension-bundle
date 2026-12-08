@@ -154,7 +154,7 @@ export function normalizeFusionPresets(raw                         )            
     const rawSteps = typeof item.maxSidekickSteps === 'number' && Number.isFinite(item.maxSidekickSteps)
       ? Math.trunc(item.maxSidekickSteps)
       : DEFAULT_MAX_SIDEKICK_STEPS
-    const maxSidekickSteps = Math.max(1, Math.min(30, rawSteps))
+    const maxSidekickSteps = Math.max(0, Math.min(100, rawSteps))
     const rawPrompt = typeof item.sidekickPrompt === 'string' ? item.sidekickPrompt.trim() : ''
     const sidekickPrompt = rawPrompt.length > MAX_SIDEKICK_PROMPT_CHARS
       ? rawPrompt.slice(0, MAX_SIDEKICK_PROMPT_CHARS)
@@ -167,7 +167,7 @@ export function normalizeFusionPresets(raw                         )            
       ...leadEffort !== undefined ? { leadEffort } : {},
       sidekickModel,
       ...sidekickEffort !== undefined ? { sidekickEffort } : {},
-      maxSidekickSteps,
+      ...maxSidekickSteps > 0 ? { maxSidekickSteps } : {},
       ...sidekickPrompt.length > 0 ? { sidekickPrompt } : {},
       enabled: item.enabled !== false,
     })
@@ -225,7 +225,7 @@ export function resolveFusionSpec(
 export function buildLeadSystemPrompt(baseSystem                    , spec                    )         {
   const instruction = [
     '<fusion_orchestration>',
-    `You are the Lead model in Dual-Context Fusion (Sidekick executor: ${spec.sidekickModel}, max ${String(spec.maxSidekickSteps)} steps per delegation).`,
+    `You are the Lead model in Dual-Context Fusion (Sidekick executor: ${spec.sidekickModel}${spec.maxSidekickSteps > 0 ? `, max ${String(spec.maxSidekickSteps)} steps per delegation` : ''}).`,
     `Delegate multi-step file reading, codebase searching, boilerplate edits, builds, and tests to \`${FUSION_SIDEKICK_TOOL_NAME}\`.`,
     'Provide a self-contained brief (goal, exact file paths, constraints, verification command). Review Sidekick results before reporting to the user.',
     'For direct conversational replies that need no multi-step workspace work, answer directly.',

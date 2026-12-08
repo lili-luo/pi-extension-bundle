@@ -55,7 +55,7 @@ export interface AccountProfile {
 }
 
 export const CUSTOM_FUSION_PREFIX = 'custom-fusion-'
-export const DEFAULT_MAX_SIDEKICK_STEPS = 12
+export const DEFAULT_MAX_SIDEKICK_STEPS = 0
 export const MAX_FUSION_PRESETS = 32
 export const MAX_SIDEKICK_PROMPT_CHARS = 1000
 const CUSTOM_FUSION_RE = /^custom-fusion-[a-z0-9][a-z0-9._-]{0,63}$/
@@ -74,7 +74,7 @@ export interface FusionPreset {
   sidekickModel: string
   /** Optional Sidekick reasoning effort override (`''` uses model default). */
   sidekickEffort?: string
-  /** Maximum Sidekick tool steps per delegation (`1..30`). */
+  /** Maximum Sidekick tool steps per delegation (`0` = automatic unlimited, `1..100` caps steps). */
   maxSidekickSteps?: number
   /** Optional extra instruction appended to the Sidekick system prompt. */
   sidekickPrompt?: string
@@ -268,6 +268,7 @@ function parseFusionPresetEntry(raw: unknown): FusionPreset | undefined {
   const sidekickEffort = typeof raw.sidekickEffort === 'string' && raw.sidekickEffort.trim().length > 0 ? raw.sidekickEffort.trim() : undefined
   const rawPrompt = typeof raw.sidekickPrompt === 'string' ? raw.sidekickPrompt.trim() : ''
   const sidekickPrompt = rawPrompt.length > MAX_SIDEKICK_PROMPT_CHARS ? rawPrompt.slice(0, MAX_SIDEKICK_PROMPT_CHARS) : rawPrompt
+  const maxSidekickSteps = intInRange(raw.maxSidekickSteps, 0, 100, DEFAULT_MAX_SIDEKICK_STEPS)
   return {
     id: isCustomFusionId(rawId) ? rawId : '',
     name: typeof raw.name === 'string' ? raw.name.trim().slice(0, 80) : '',
@@ -275,7 +276,7 @@ function parseFusionPresetEntry(raw: unknown): FusionPreset | undefined {
     ...leadEffort !== undefined ? { leadEffort } : {},
     sidekickModel,
     ...sidekickEffort !== undefined ? { sidekickEffort } : {},
-    maxSidekickSteps: intInRange(raw.maxSidekickSteps, 1, 30, DEFAULT_MAX_SIDEKICK_STEPS),
+    ...maxSidekickSteps > 0 ? { maxSidekickSteps } : {},
     ...sidekickPrompt.length > 0 ? { sidekickPrompt } : {},
     enabled: booleanValue(raw.enabled, true),
   }

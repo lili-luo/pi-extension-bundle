@@ -165,10 +165,13 @@ test('Pi Fusion preset normalization, spec resolution, and validateConfig filter
   assert.equal(normalized[0].id, 'custom-fusion-opus-swe')
   assert.equal(normalized[1].id, 'custom-fusion-opus-swe-2')
   assert.equal(normalized[0].maxSidekickSteps, 8)
+  assert.equal(normalized[1].maxSidekickSteps, undefined)
   assert.equal(normalized[0].sidekickPrompt, 'run tests')
 
   const customSpec = resolveFusionSpec('custom-fusion-opus-swe', normalized)
-  assert.ok(customSpec)
+  const autoSpec = resolveFusionSpec('custom-fusion-opus-swe-2', normalized)
+  assert.ok(customSpec && autoSpec)
+  assert.equal(autoSpec.maxSidekickSteps, 0)
   assert.equal(customSpec.custom, true)
   assert.equal(customSpec.leadModel, 'claude-opus-5-5')
   assert.equal(customSpec.leadEffort, 'high')
@@ -183,13 +186,15 @@ test('Pi Fusion preset normalization, spec resolution, and validateConfig filter
 
   const validated = validateConfig({
     fusionPresets: [
-      { id: 'bad-prefix', name: 'A', leadModel: 'gpt-6-2-astra', sidekickModel: 'swe-2-1', maxSidekickSteps: 99 },
+      { id: 'bad-prefix', name: 'A', leadModel: 'gpt-6-2-astra', sidekickModel: 'swe-2-1', maxSidekickSteps: 150 },
+      { id: '', name: 'Auto', leadModel: 'gpt-6-2-astra', sidekickModel: 'swe-2-1' },
       { leadModel: '', sidekickModel: 'swe-2-1' },
     ],
   })
-  assert.equal(validated.fusionPresets.length, 1)
+  assert.equal(validated.fusionPresets.length, 2)
   assert.equal(validated.fusionPresets[0].id, '')
-  assert.equal(validated.fusionPresets[0].maxSidekickSteps, 30)
+  assert.equal(validated.fusionPresets[0].maxSidekickSteps, 100)
+  assert.equal(validated.fusionPresets[1].maxSidekickSteps, undefined)
 })
 
 test('Pi Dual-context Proxy Fusion runs multi-step Sidekick delegation, sticky cache, and Lead/Sidekick accounting', async () => {

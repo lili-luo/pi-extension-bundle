@@ -62,7 +62,7 @@ pi -e ./pi-devin-acp
 | `/devin status` | 查看当前引擎、CLI 版本、已启用/可用模型数、活跃会话、Prompt Cache 剩余倒计时及账号池状态 |
 | `/devin quota [--force] [accountId]` | 查询实时计划额度（日/周配额剩余百分比、重置时间、ACU/按量余额） |
 | `/devin mode [acp\|proxy]` | 切换引擎模式（`acp` 对应 `native`） |
-| `/devin fusion [list\|add\|enable\|disable\|remove]` | 管理反代双上下文 Fusion 自定义组合（支持指定 `--lead-effort`、`--sidekick-effort`、`--max-steps`、`--prompt`） |
+| `/devin fusion [list\|add\|enable\|disable\|remove]` | 管理反代双上下文 Fusion 自定义组合（副手默认全自动不限步数，可选指定 `--lead-effort`、`--sidekick-effort`、`--prompt`） |
 | `/devin models [list\|allow <id...>\|reset]` | 查看可用模型或设置/重置暴露白名单 |
 | `/devin accounts list` | 列出所有已配置账号、登录来源、优先级/权重与冷却状态 |
 | `/devin accounts add [id] [remark]` | 新增沙箱账号并提示写入 API Key 或浏览器登录 |

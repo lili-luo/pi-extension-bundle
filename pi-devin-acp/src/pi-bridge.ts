@@ -890,8 +890,8 @@ function parseFusionAddTokens(tokens: readonly string[]): { ok: true; preset: Fu
       const val = nextValue('--max-steps')
       if (val === undefined) return { ok: false, error: 'Missing value for --max-steps.' }
       const parsed = Number(val)
-      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 30) {
-        return { ok: false, error: `Invalid --max-steps "${val}". Expected integer 1..30.` }
+      if (!Number.isInteger(parsed) || parsed < 0 || parsed > 100) {
+        return { ok: false, error: `Invalid --max-steps "${val}". Expected integer 0..100 (0 = unlimited).` }
       }
       maxSteps = parsed
       continue
@@ -914,7 +914,7 @@ function parseFusionAddTokens(tokens: readonly string[]): { ok: true; preset: Fu
   if (leadModel.length === 0 || sidekickModel.length === 0) {
     return {
       ok: false,
-      error: 'Usage: /devin fusion add <leadModel> <sidekickModel> [name] [--lead-effort=...] [--sidekick-effort=...] [--max-steps=1..30] [--prompt=...]',
+      error: 'Usage: /devin fusion add <leadModel> <sidekickModel> [name] [--lead-effort=...] [--sidekick-effort=...] [--max-steps=0..100] [--prompt=...]',
     }
   }
   if (
@@ -933,7 +933,7 @@ function parseFusionAddTokens(tokens: readonly string[]): { ok: true; preset: Fu
       ...(leadEffort !== undefined ? { leadEffort } : {}),
       sidekickModel,
       ...(sidekickEffort !== undefined ? { sidekickEffort } : {}),
-      maxSidekickSteps: maxSteps,
+      ...(maxSteps > 0 ? { maxSidekickSteps: maxSteps } : {}),
       ...(sidekickPrompt.length > 0 ? { sidekickPrompt } : {}),
       enabled: true,
     },
@@ -1369,7 +1369,8 @@ export function registerDevinExtension(
       const sidekick = `${preset.sidekickModel}${preset.sidekickEffort ? ` (${preset.sidekickEffort})` : ''}`
       const stateLabel = preset.enabled ? 'enabled' : 'disabled'
       const promptHint = preset.sidekickPrompt ? ` | prompt="${preset.sidekickPrompt.slice(0, 40)}"` : ''
-      lines.push(`  - ${preset.id} [${stateLabel}]: ${preset.name} | ${lead} + ${sidekick} | <=${preset.maxSidekickSteps ?? DEFAULT_MAX_SIDEKICK_STEPS} steps${promptHint}`)
+      const stepsHint = preset.maxSidekickSteps && preset.maxSidekickSteps > 0 ? ` | <=${preset.maxSidekickSteps} steps` : ''
+      lines.push(`  - ${preset.id} [${stateLabel}]: ${preset.name} | ${lead} + ${sidekick}${stepsHint}${promptHint}`)
     }
     return lines.join('\n')
   }
