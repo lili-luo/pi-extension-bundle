@@ -45,7 +45,7 @@ pi -e ./pi-devin-acp
 ## 双引擎：`ACP` vs `Proxy`
 
 - **`ACP`（`native`，默认）**：在当前 Pi 工作目录（`cwd`）中为每个账号启动独立的 `devin acp --process-model in-process`，Devin 原生 agent 在工作区内直接读写文件与执行命令；同一会话增量续聊，历史变更或换号后通过 `<pi_history>` 重建会话。
-- **`Proxy`（`proxy`，反代）**：直接通过 Connect-RPC 调用 `ApiServerService/GetChatMessage`，不拉起 `devin acp` 子进程；支持工具调用、当前轮内联图片与推理强度映射，全部工具交回 Pi 执行。
+- **`Proxy`（`proxy`，反代）**：直接通过 Connect-RPC 调用 `ApiServerService/GetChatMessage`，不拉起 `devin acp` 子进程；同会话按 `(conversationId, accountId)` 复用稳定的 `fingerprint`、`trajectoryId`、`cascadeId` 与确定性消息 UUID 以稳定命中后端 Prompt Cache，支持工具调用、当前轮内联图片与推理强度映射，全部工具交回 Pi 执行；并按 `GetCliModelConfigs` 下发的模型缓存保留时长在 Pi 页脚与 `/devin status` 实时显示缓存过期倒计时。
 
 运行 `/devin mode acp` 或 `/devin mode proxy` 即可即时切换，无需重启 Pi。
 
@@ -59,7 +59,7 @@ pi -e ./pi-devin-acp
 
 | 命令 | 说明 |
 | --- | --- |
-| `/devin status` | 查看当前引擎、CLI 版本、已启用/可用模型数、活跃会话及账号池状态 |
+| `/devin status` | 查看当前引擎、CLI 版本、已启用/可用模型数、活跃会话、Prompt Cache 剩余倒计时及账号池状态 |
 | `/devin quota [--force] [accountId]` | 查询实时计划额度（日/周配额剩余百分比、重置时间、ACU/按量余额） |
 | `/devin mode [acp\|proxy]` | 切换引擎模式（`acp` 对应 `native`） |
 | `/devin models [list\|allow <id...>\|reset]` | 查看可用模型或设置/重置暴露白名单 |

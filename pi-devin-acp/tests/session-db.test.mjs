@@ -111,6 +111,7 @@ test('readDevinSessionTelemetry deduplicates request_id, clamps buffered bursts,
           output_tokens: 289,
           cache_read_tokens: 10_950,
           cache_creation_tokens: 200,
+          cache_creation_1h_tokens: 12_000,
           ttft_ms: 6_138,
           total_time_ms: 6_160,
         },
@@ -130,6 +131,8 @@ test('readDevinSessionTelemetry deduplicates request_id, clamps buffered bursts,
     assert.equal(full.cacheReadTokens, 20_850)
     assert.equal(full.cacheWriteTokens, 200)
     assert.equal(full.outputTokens, 1_289)
+    assert.equal(full.lastCallAtMs, Date.parse('2026-11-29T03:51:48.000Z'))
+    assert.equal(full.cacheCreation1hTokens, 12_000)
     assert.deepEqual(full.latestPrompt, { inputTokens: 50, outputTokens: 289, cacheReadTokens: 10_950, cacheWriteTokens: 200 })
 
     // Incremental delta after row 4 sees only Call 2
@@ -138,11 +141,14 @@ test('readDevinSessionTelemetry deduplicates request_id, clamps buffered bursts,
     assert.equal(delta.steps, 1)
     assert.equal(delta.outputTokens, 289)
     assert.equal(delta.toolMs, 0)
+    assert.equal(delta.lastCallAtMs, Date.parse('2026-11-29T03:51:48.000Z'))
 
     const merged = mergeDevinTelemetry([full, delta])
     assert.ok(merged)
     assert.equal(merged.steps, 3)
     assert.equal(merged.outputTokens, 1_578)
+    assert.equal(merged.lastCallAtMs, Date.parse('2026-11-29T03:51:48.000Z'))
+    assert.equal(merged.cacheCreation1hTokens, 12_000)
   })
 })
 

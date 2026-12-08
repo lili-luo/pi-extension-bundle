@@ -57,7 +57,7 @@ function writeKey(home, accountId, key) {
 
 const account = (id, extra = {}) => ({ id, displayName: '', enabled: true, visibleModels: [], priority: 1, weight: 1, ...extra })
 
-function makeRuntime({ home = freshHome(), accounts = [account('a')], env = {}, spawnTerminal, isSubagentSession, onSpawn, command, runCommand, fetchProxy, ...overrides } = {}) {
+function makeRuntime({ home = freshHome(), accounts = [account('a')], env = {}, spawnTerminal, isSubagentSession, onSpawn, command, runCommand, fetchProxy, fetchProto, ...overrides } = {}) {
   const configuredCommand = command === undefined ? process.execPath : command()
   const config = {
     provider: 'devin', displayName: '', modelDisplayNames: {}, command: configuredCommand, env: {}, home,
@@ -82,6 +82,7 @@ function makeRuntime({ home = freshHome(), accounts = [account('a')], env = {}, 
     log: { info: message => agentLog.push(message), warn: message => agentLog.push(message) },
     onModelsChanged: () => undefined,
     ...fetchProxy !== undefined ? { fetchProxy } : {},
+    ...fetchProto !== undefined ? { fetchProto } : {},
   }
   return { runtime: new DevinRuntime(host, config), home }
 }
@@ -819,5 +820,84 @@ test('retired bridge engineMode in validateConfig falls back to proxy cleanly', 
     assert.equal(rawRuntime.status().engineMode, 'proxy')
   } finally {
     await rawRuntime.dispose()
+  }
+})
+
+test('proxy mode reuses sticky session identity across steps and cacheStatus computes server-config / 1h / default TTLs', async () => {
+  const { encodeConnectFrame, takeConnectFrames } = await import('../lib/proxy/connect.js')
+  const { fieldMap, finishMessage, messageField, stringField, stringValue, submessage, varintField } = await import('../lib/proxy/proto.js')
+  const { CLI_MODEL_CONFIGS_PATH } = await import('../lib/proxy/request.js')
+  const home = freshHome()
+  const bodies = []
+  const configsPayload = finishMessage([
+    ...messageField(1, (cfg) => {
+      cfg.push(
+        ...stringField(22, 'gpt-6-2-astra-medium'),
+        ...messageField(23, (info) => { info.push(...stringField(23, 'gpt-6-2-astra')) }),
+        ...messageField(35, (traits) => {
+          traits.push(...messageField(1, (ka) => { ka.push(...varintField(2, 1680), ...varintField(3, 2)) }))
+        }),
+      )
+    }),
+  ])
+  const { runtime } = makeRuntime({
+    home,
+    fetchProto: async (url) => {
+      if (url.endsWith(CLI_MODEL_CONFIGS_PATH)) return { status: 200, body: configsPayload }
+      return { status: 404, body: undefined }
+    },
+    fetchProxy: async (_url, init) => {
+      const [frame] = takeConnectFrames({ bytes: Uint8Array.from(init.body) })
+      bodies.push(fieldMap(frame.body))
+      async function* stream() {
+        yield encodeConnectFrame(finishMessage([
+          ...stringField(3, 'ok'),
+          ...messageField(7, (into) => { into.push(...varintField(2, 5), ...varintField(3, 4)) }),
+        ]))
+        yield Buffer.from([0x02, 0, 0, 0, 2, 0x7b, 0x7d])
+      }
+      return { status: 200, stream: stream() }
+    },
+  })
+  writeKey(home, 'a', 'key-a')
+  runtime.configure({ engineMode: 'proxy' })
+  try {
+    await runtime.refreshAccounts()
+    await runtime.refreshModelCacheTtls(true)
+    const msg1 = { id: 'id-1', role: 'user', content: [{ type: 'text', text: 'step 1' }] }
+    const msg2 = { id: 'id-2', role: 'assistant', content: [{ type: 'text', text: 'ok' }] }
+    const msg3 = { id: 'id-3', role: 'user', content: [{ type: 'text', text: 'step 2' }] }
+    await collect(runtime.stream({ provider: 'devin', model: 'gpt-6-2-astra', sessionId: 'sess-sticky', messages: [msg1] }))
+    await collect(runtime.stream({ provider: 'devin', model: 'gpt-6-2-astra', sessionId: 'sess-sticky', messages: [msg1, msg2, msg3] }))
+    assert.equal(bodies.length, 2)
+    assert.equal(stringValue(submessage(bodies[0], 1), 31), stringValue(submessage(bodies[1], 1), 31))
+    assert.equal(stringValue(submessage(bodies[0], 15), 1), stringValue(submessage(bodies[1], 15), 1))
+    assert.equal(stringValue(bodies[0], 16), stringValue(bodies[1], 16))
+    const ids0 = (bodies[0].get(3) ?? []).map(f => stringValue(fieldMap(f.bytes), 1))
+    const ids1 = (bodies[1].get(3) ?? []).map(f => stringValue(fieldMap(f.bytes), 1))
+    assert.equal(ids0[0], ids1[0])
+
+    const serverCache = runtime.cacheStatus('sess-sticky')
+    assert.ok(serverCache)
+    assert.equal(serverCache.ttlMs, 1_680_000)
+    assert.equal(serverCache.source, 'server-config')
+
+    const oneHour = runtime.cacheStatus('sess-sticky', { lastCallAtMs: 1_700_000_000_000, cacheCreation1hTokens: 500 }, {
+      sessionId: 'sess-sticky', model: 'claude-opus-5-5', mode: 'accept-edits', accountId: 'a',
+      inputTokens: 1, outputTokens: 1, reasoningTokens: 0, cacheReadTokens: 0, totalTokens: 2, turns: 1,
+      updatedAt: '2026-12-08T00:00:00.000Z',
+    })
+    assert.equal(oneHour.ttlMs, 3_600_000)
+    assert.equal(oneHour.source, '1h-write')
+
+    const fallback = runtime.cacheStatus('sess-sticky', null, {
+      sessionId: 'sess-sticky', model: 'swe-2-1', mode: 'proxy', accountId: 'a',
+      inputTokens: 1, outputTokens: 1, reasoningTokens: 0, cacheReadTokens: 0, totalTokens: 2, turns: 1,
+      updatedAt: '2026-12-08T00:00:00.000Z',
+    })
+    assert.equal(fallback.ttlMs, 300_000)
+    assert.equal(fallback.source, 'default')
+  } finally {
+    await runtime.dispose()
   }
 })

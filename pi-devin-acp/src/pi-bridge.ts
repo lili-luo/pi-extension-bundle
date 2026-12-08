@@ -56,7 +56,7 @@ import {
 import type { ContentBlock, GenerateOptions, RequestMessage, ToolSchema } from './llm-types.ts'
 import { resolveDevinBinary } from './preflight.ts'
 import type { DevinQuotaStatus } from './quota.ts'
-import { DevinRuntime, type DevinStatus } from './runtime.ts'
+import { type DevinCacheStatus, DevinRuntime, type DevinStatus } from './runtime.ts'
 import { digest } from './util.ts'
 
 /** Custom API identifier declared on Devin models in Pi. */
@@ -346,6 +346,7 @@ export interface PiStreamBridgeOptions {
   sleep?: (ms: number, signal?: AbortSignal) => Promise<boolean>
   maxRetries?: number
   random?: () => number
+  onTurnFinished?: () => void
 }
 
 /**
@@ -617,6 +618,7 @@ export function createPiStreamSimple(
             if (pendingTerminal?.kind === 'done') {
               ensureStarted()
               output.stopReason = pendingTerminal.reason
+              bridgeOptions.onTurnFinished?.()
               stream.push({ type: 'done', reason: pendingTerminal.reason, message: output })
               stream.end()
               return
@@ -692,22 +694,54 @@ export function parseDevinEngineMode(raw: string): EngineMode | undefined {
   return asEngineMode(lower)
 }
 
-function formatFooterStatus(runtime: DevinRuntime): string {
+/** Format remaining prompt-cache TTL into a concise badge string. */
+export function formatCacheCompact(remainingMs: number): string {
+  const totalSec = Math.max(1, Math.ceil(remainingMs / 1_000))
+  if (totalSec >= 3_600) {
+    const hours = Math.floor(totalSec / 3_600)
+    const mins = Math.floor((totalSec % 3_600) / 60)
+    return `${hours}h${String(mins).padStart(2, '0')}m`
+  }
+  if (totalSec >= 600) return `${Math.floor(totalSec / 60)}m`
+  if (totalSec >= 60) {
+    const mins = Math.floor(totalSec / 60)
+    const secs = totalSec % 60
+    return `${mins}:${String(secs).padStart(2, '0')}`
+  }
+  return `${totalSec}s`
+}
+
+function formatFooterStatus(runtime: DevinRuntime, sessionId?: string, nowMs = Date.now()): string {
   const mode = runtime.engineMode() === 'native' ? 'acp' : 'proxy'
   const enabledAccounts = runtime.accounts().filter(a => a.enabled && a.signedIn).length
   const acctText = enabledAccounts > 1 ? ` · ${enabledAccounts} accts` : ''
-  return `devin: ${mode}${acctText}`
+  const cache = sessionId ? runtime.cacheStatus(sessionId) : null
+  const remainingMs = cache ? Date.parse(cache.expiresAt) - nowMs : 0
+  const cacheText = remainingMs > 0 ? ` · cache ${formatCacheCompact(remainingMs)}` : ''
+  return `devin: ${mode}${acctText}${cacheText}`
 }
 
 /** Format a human-readable status summary for `/devin status`. */
-export function formatStatusReport(status: DevinStatus): string {
+export function formatStatusReport(
+  status: DevinStatus,
+  cache: DevinCacheStatus | null = null,
+  nowMs = Date.now(),
+): string {
   const engineLabel = status.engineMode === 'native' ? 'ACP (native)' : 'Proxy (GetChatMessage)'
   const lines = [
     `Provider: ${status.displayName} (state: ${status.state} — ${status.detail})`,
     `Engine: ${engineLabel} | CLI: ${status.binary || 'not found'}${status.shortVersion && status.shortVersion !== 'unknown' ? ` (v${status.shortVersion})` : ''}`,
     `Models: ${status.models.length} enabled / ${status.availableModels.length} available | Live ACP sessions: ${status.liveSessions}`,
-    `Accounts (${status.accounts.length}):`,
   ]
+  if (cache) {
+    const remainingMs = Date.parse(cache.expiresAt) - nowMs
+    lines.push(
+      remainingMs > 0
+        ? `Prompt cache: ${formatCacheCompact(remainingMs)} remaining (${cache.source})`
+        : `Prompt cache: expired (${cache.source})`,
+    )
+  }
+  lines.push(`Accounts (${status.accounts.length}):`)
   for (const acct of status.accounts) {
     const flags = [
       acct.system ? 'system' : 'sandbox',
@@ -781,12 +815,23 @@ export function registerDevinExtension(
   let activeSessionId: string | undefined
   let activeCwd: string | undefined
   let disposed = false
+  let lastFooterCtx: Pick<ExtensionContext, 'model' | 'ui'> | undefined
+  let footerTimer: ReturnType<typeof setInterval> | undefined
   const subagentSessionIds = new Set<string>()
+
+  const stopFooterTimer = (): void => {
+    if (!footerTimer) return
+    clearInterval(footerTimer)
+    footerTimer = undefined
+  }
 
   const streamSimple = createPiStreamSimple({
     runtime,
     getSessionId: () => activeSessionId,
     getCwd: () => activeCwd,
+    onTurnFinished: () => {
+      if (lastFooterCtx) syncFooterStatus(lastFooterCtx)
+    },
   })
 
   const buildProviderConfig = (): ProviderConfig => ({
@@ -819,10 +864,27 @@ export function registerDevinExtension(
   refreshProvider()
 
   const syncFooterStatus = (ctx: Pick<ExtensionContext, 'model' | 'ui'>): void => {
-    if (ctx.model?.provider === providerId) {
-      ctx.ui.setStatus('devin', formatFooterStatus(runtime))
-    } else {
-      ctx.ui.setStatus('devin', undefined)
+    lastFooterCtx = ctx
+    if (disposed || ctx.model?.provider !== providerId) {
+      stopFooterTimer()
+      if (!disposed) ctx.ui.setStatus('devin', undefined)
+      return
+    }
+    const nowMs = Date.now()
+    ctx.ui.setStatus('devin', formatFooterStatus(runtime, activeSessionId, nowMs))
+    const cache = activeSessionId ? runtime.cacheStatus(activeSessionId) : null
+    const cacheActive = cache !== null && Date.parse(cache.expiresAt) > nowMs
+    if (cacheActive && !footerTimer) {
+      footerTimer = setInterval(() => {
+        if (disposed || !lastFooterCtx) {
+          stopFooterTimer()
+          return
+        }
+        syncFooterStatus(lastFooterCtx)
+      }, 5_000)
+      footerTimer.unref?.()
+    } else if (!cacheActive) {
+      stopFooterTimer()
     }
   }
 
@@ -1174,7 +1236,8 @@ export function registerDevinExtension(
     const rest = tokens.slice(1)
 
     if (cmd === 'status') {
-      ctx.ui.notify(formatStatusReport(runtime.status()), 'info')
+      const sid = activeSessionId ?? ctx.sessionManager?.getSessionId?.()
+      ctx.ui.notify(formatStatusReport(runtime.status(), sid ? runtime.cacheStatus(sid) : null), 'info')
       return
     }
 
@@ -1358,6 +1421,7 @@ export function registerDevinExtension(
 
   pi.on('session_shutdown', async () => {
     disposed = true
+    stopFooterTimer()
     await runtime.dispose()
   })
 

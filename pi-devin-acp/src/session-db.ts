@@ -66,6 +66,13 @@ export interface DevinTurnTelemetry {
   /** Summed `cache_creation_tokens` across all calls. */
   cacheWriteTokens: number
   /**
+   * Timestamp (epoch ms) of the latest recorded inference call (`metrics`),
+   * advancing whenever the CLI or `cache_keepalive` writes a new step.
+   */
+  lastCallAtMs?: number
+  /** Positive `cache_creation_1h_tokens` reported on the latest call, when any. */
+  cacheCreation1hTokens?: number
+  /**
    * Latest inference call, disjoint buckets.
    *
    * One DSH step is one request. Context occupancy and the usage pill read
@@ -145,6 +152,7 @@ interface RawMetrics {
   output_tokens?: unknown
   cache_read_tokens?: unknown
   cache_creation_tokens?: unknown
+  cache_creation_1h_tokens?: unknown
   ttft_ms?: unknown
   total_time_ms?: unknown
 }
@@ -190,6 +198,7 @@ export function readDevinSessionTelemetry(
     if (rows.length === 0) return undefined
 
     const calls = new Map<string, RawMetrics>()
+    const callTimestamps = new Map<string, number>()
     const toolStarts = new Map<string, number>()
     const toolEnds = new Map<string, number>()
 
@@ -210,10 +219,11 @@ export function readDevinSessionTelemetry(
       const metrics = meta?.metrics !== null && typeof meta?.metrics === 'object' && !Array.isArray(meta?.metrics)
         ? meta.metrics as RawMetrics
         : undefined
+      const ts = parseTimestampMs(meta?.created_at) ?? parseTimestampMs(row.created_at)
       if (requestId !== undefined && metrics !== undefined) {
         calls.set(requestId, metrics)
+        if (ts !== undefined) callTimestamps.set(requestId, ts)
       }
-      const ts = parseTimestampMs(meta?.created_at) ?? parseTimestampMs(row.created_at)
       if (ts !== undefined && Array.isArray(cm.tool_calls)) {
         for (const tc of cm.tool_calls) {
           if (tc === null || typeof tc !== 'object') continue
@@ -246,11 +256,13 @@ export function readDevinSessionTelemetry(
     let cacheReadTokens = 0
     let cacheWriteTokens = 0
     let latestPrompt: DevinTurnTelemetry['latestPrompt']
+    let cacheCreation1hTokens: number | undefined
 
     for (const m of calls.values()) {
       const inTok = finiteNonNeg(m.input_tokens) ?? 0
       const crTok = finiteNonNeg(m.cache_read_tokens) ?? 0
       const cwTok = finiteNonNeg(m.cache_creation_tokens) ?? 0
+      const c1hTok = finiteNonNeg(m.cache_creation_1h_tokens)
       const outTok = finiteNonNeg(m.output_tokens) ?? 0
       const totMs = finiteNonNeg(m.total_time_ms) ?? 0
       const ttft = finiteNonNeg(m.ttft_ms)
@@ -271,6 +283,12 @@ export function readDevinSessionTelemetry(
         decodeTokens += outTok
       }
       latestPrompt = { inputTokens: inTok, outputTokens: outTok, cacheReadTokens: crTok, cacheWriteTokens: cwTok }
+      cacheCreation1hTokens = c1hTok !== undefined && c1hTok > 0 ? c1hTok : undefined
+    }
+
+    let lastCallAtMs = 0
+    for (const ts of callTimestamps.values()) {
+      if (ts > lastCallAtMs) lastCallAtMs = ts
     }
 
     return {
@@ -285,6 +303,8 @@ export function readDevinSessionTelemetry(
       outputTokens,
       cacheReadTokens,
       cacheWriteTokens,
+      ...(lastCallAtMs > 0 ? { lastCallAtMs } : {}),
+      ...(cacheCreation1hTokens !== undefined ? { cacheCreation1hTokens } : {}),
       ...(latestPrompt !== undefined ? { latestPrompt } : {}),
     }
   } catch {
@@ -326,6 +346,10 @@ export function mergeDevinTelemetry(items: readonly DevinTurnTelemetry[]): Devin
     out.outputTokens += item.outputTokens
     out.cacheReadTokens += item.cacheReadTokens
     out.cacheWriteTokens += item.cacheWriteTokens
+    if (item.lastCallAtMs !== undefined && item.lastCallAtMs > (out.lastCallAtMs ?? 0)) {
+      out.lastCallAtMs = item.lastCallAtMs
+    }
+    if (item.cacheCreation1hTokens !== undefined) out.cacheCreation1hTokens = item.cacheCreation1hTokens
     if (item.latestPrompt !== undefined) out.latestPrompt = item.latestPrompt
   }
   return out

@@ -8,7 +8,7 @@ import test from 'node:test'
 
 import { encodeConnectFrame, failureForConnect, failureForHttp, takeConnectFrames } from '../lib/proxy/connect.js'
 import { fieldMap, finishMessage, messageField, stringField, stringValue, submessage, varintField, varintValue } from '../lib/proxy/proto.js'
-import { encodeChatRequest, chatModelUid, modelUidFor } from '../lib/proxy/request.js'
+import { createProxySession, encodeChatRequest, chatModelUid, modelUidFor, parseCliModelCacheTtls } from '../lib/proxy/request.js'
 import { ProxyResponseAssembler, decodeChatDelta, finishForStop } from '../lib/proxy/response.js'
 
 const text = (value) => ({ type: 'text', text: value })
@@ -212,4 +212,62 @@ test('Connect frames round-trip, including gzip and the end-stream error', () =>
   assert.equal(failureForConnect('not_found', 'missing').code, 'UNKNOWN_MODEL')
   assert.equal(failureForConnect('internal', 'boom').status, 502)
   assert.equal(failureForHttp(401, Buffer.from('{"code":"unauthenticated","message":"expired"}')).code, 'AUTH')
+})
+
+test('sticky proxy session preserves fingerprint, trajectoryId, cascadeId, and message ids across turns', async () => {
+  const session = createProxySession()
+  const baseInput = {
+    apiKey: 'key-a',
+    version: '3000.16.16',
+    platform: 'darwin',
+    modelUid: 'swe-2-1-max',
+    session,
+    resolveImage: async () => undefined,
+  }
+  const msg1 = { id: 'm-1', role: 'user', content: [text('first prompt')] }
+  const msg2 = { id: 'm-2', role: 'assistant', content: [text('first reply')] }
+  const msg3 = { id: 'm-3', role: 'user', content: [text('second prompt')] }
+  const body1 = await encodeChatRequest({ ...baseInput, options: { provider: 'devin', model: 'swe-2-1', messages: [msg1] } })
+  const body2 = await encodeChatRequest({ ...baseInput, options: { provider: 'devin', model: 'swe-2-1', messages: [msg1, msg2, msg3] } })
+  const r1 = fieldMap(body1)
+  const r2 = fieldMap(body2)
+  assert.equal(stringValue(submessage(r1, 1), 31), session.fingerprint)
+  assert.equal(stringValue(submessage(r2, 1), 31), session.fingerprint)
+  assert.equal(stringValue(submessage(r1, 15), 1), session.trajectoryId)
+  assert.equal(stringValue(submessage(r2, 15), 1), session.trajectoryId)
+  assert.equal(stringValue(r1, 16), session.cascadeId)
+  assert.equal(stringValue(r2, 16), session.cascadeId)
+  assert.notEqual(stringValue(r1, 22), stringValue(r2, 22), 'executionId still rotates per call')
+  const p1 = (r1.get(3) ?? []).map(f => stringValue(fieldMap(f.bytes), 1))
+  const p2 = (r2.get(3) ?? []).map(f => stringValue(fieldMap(f.bytes), 1))
+  assert.equal(p1[0], p2[0], 'historical message uuid stays identical across steps')
+  assert.equal(p2.length, 3)
+  assert.notEqual(p2[0], p2[2])
+})
+
+test('parseCliModelCacheTtls extracts ping_interval_seconds by model_uid and base slug', () => {
+  const payload = finishMessage([
+    ...messageField(1, (cfg) => {
+      cfg.push(
+        ...stringField(22, 'gpt-6-2-astra-medium'),
+        ...messageField(23, (info) => { info.push(...stringField(23, 'gpt-6-2-astra')) }),
+        ...messageField(35, (traits) => {
+          traits.push(...messageField(1, (ka) => { ka.push(...varintField(2, 1680), ...varintField(3, 2)) }))
+        }),
+      )
+    }),
+    ...messageField(1, (cfg) => {
+      cfg.push(
+        ...stringField(22, 'swe-2-high'),
+        ...messageField(35, (traits) => {
+          traits.push(...messageField(1, (ka) => { ka.push(...varintField(3, 0)) }))
+        }),
+      )
+    }),
+  ])
+  const ttls = parseCliModelCacheTtls(payload)
+  assert.deepEqual(ttls, {
+    'gpt-6-2-astra-medium': 1_680_000,
+    'gpt-6-2-astra': 1_680_000,
+  })
 })

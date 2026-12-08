@@ -433,3 +433,125 @@ test('registerDevinExtension wires provider, /devin commands, quota, accounts, i
   await listeners.get('session_shutdown')()
   assert.equal(runtime.status().liveSessions, 0)
 })
+
+test('proxy turn updates footer countdown and /devin status cache line', async () => {
+  const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { validateConfig } = await import('../lib/config.js')
+  const { encodeConnectFrame } = await import('../lib/proxy/connect.js')
+  const { finishMessage, messageField, stringField, varintField } = await import('../lib/proxy/proto.js')
+  const { CLI_MODEL_CONFIGS_PATH } = await import('../lib/proxy/request.js')
+  const { DevinRuntime } = await import('../lib/runtime.js')
+  const { formatCacheCompact, formatStatusReport, registerDevinExtension } = await import('../lib/pi-bridge.js')
+
+  assert.equal(formatCacheCompact(45_000), '45s')
+  assert.equal(formatCacheCompact(263_000), '4:23')
+  assert.equal(formatCacheCompact(1_680_000), '28m')
+  assert.equal(formatCacheCompact(3_600_000), '1h00m')
+
+  const root = mkdtempSync(join(tmpdir(), 'pi-devin-cache-ui-'))
+  const home = join(root, 'home')
+  const configPath = join(root, 'devin-acp.json')
+  mkdirSync(join(home, 'accounts', 'a', 'data', 'devin'), { recursive: true })
+  writeFileSync(join(home, 'accounts', 'a', 'data', 'devin', 'credentials.toml'), 'windsurf_api_key = "key-a"\n')
+
+  const configsPayload = finishMessage([
+    ...messageField(1, (cfg) => {
+      cfg.push(
+        ...stringField(22, 'gpt-6-2-astra-medium'),
+        ...messageField(23, (info) => { info.push(...stringField(23, 'gpt-6-2-astra')) }),
+        ...messageField(35, (traits) => {
+          traits.push(...messageField(1, (ka) => { ka.push(...varintField(2, 1680), ...varintField(3, 2)) }))
+        }),
+      )
+    }),
+  ])
+
+  const config = validateConfig({
+    home,
+    engineMode: 'proxy',
+    accounts: [{ id: 'a', displayName: 'Primary', enabled: true, visibleModels: [] }],
+  })
+  const runtime = new DevinRuntime({
+    command: () => '/bin/false',
+    cwd: () => root,
+    env: () => ({}),
+    spawn: async () => { throw new Error('unexpected acp spawn') },
+    resolveImage: async () => undefined,
+    log: { info: () => undefined, warn: () => undefined },
+    onModelsChanged: () => undefined,
+    fetchProto: async (url) => {
+      if (url.endsWith(CLI_MODEL_CONFIGS_PATH)) return { status: 200, body: configsPayload }
+      return { status: 404, body: undefined }
+    },
+    fetchProxy: async () => ({
+      status: 200,
+      stream: (async function* () {
+        yield encodeConnectFrame(finishMessage([
+          ...stringField(3, 'cached ok'),
+          ...messageField(7, (into) => { into.push(...varintField(2, 5), ...varintField(3, 4)) }),
+        ]))
+        yield Buffer.from([0x02, 0, 0, 0, 2, 0x7b, 0x7d])
+      })(),
+    }),
+  }, config)
+  await runtime.refreshAccounts()
+  await runtime.refreshModelCacheTtls(true)
+
+  const providers = new Map()
+  const commands = new Map()
+  const listeners = new Map()
+  const statuses = []
+  const notices = []
+  const pi = {
+    registerProvider(id, def) { providers.set(id, def) },
+    registerCommand(name, def) { commands.set(name, def) },
+    on(event, fn) { listeners.set(event, fn) },
+  }
+  const makeUiCtx = (sessionId = 'sess-ui-cache') => ({
+    cwd: root,
+    model: { provider: 'devin', id: 'gpt-6-2-astra' },
+    sessionManager: { getSessionId: () => sessionId },
+    ui: {
+      setStatus(key, val) { statuses.push({ key, val }) },
+      notify(msg, level) { notices.push({ msg, level }) },
+    },
+  })
+
+  try {
+    const bridge = registerDevinExtension(pi, runtime, { config, configPath })
+    const modelSelect = listeners.get('model_select')
+    assert.ok(modelSelect)
+    await modelSelect({}, makeUiCtx())
+    assert.equal(statuses.at(-1).val, 'devin: proxy')
+
+    const providerDef = providers.get('devin')
+    const baseModel = providerDef.models.find(m => m.id === 'gpt-6-2-astra')
+    assert.ok(baseModel)
+    const stream = providerDef.streamSimple(
+      { ...baseModel, provider: 'devin' },
+      { messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }], timestamp: Date.now() }] },
+    )
+    const { result } = await drainStream(stream)
+    assert.equal(result.stopReason, 'stop')
+
+    assert.match(statuses.at(-1).val, /^devin: proxy · cache (28m|27m)$/)
+    await bridge.handleCommand('status', makeUiCtx())
+    assert.match(notices.at(-1).msg, /Prompt cache: (28m|27m) remaining \(server-config\)/)
+
+    const reportExpired = formatStatusReport(runtime.status(), {
+      expiresAt: new Date(1_700_000_000_000).toISOString(),
+      ttlMs: 300_000,
+      updatedAt: new Date(1_699_999_700_000).toISOString(),
+      source: 'default',
+      model: 'swe-2-1',
+    }, 1_700_000_001_000)
+    assert.match(reportExpired, /Prompt cache: expired \(default\)/)
+
+    await listeners.get('session_shutdown')()
+  } finally {
+    await runtime.dispose()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
