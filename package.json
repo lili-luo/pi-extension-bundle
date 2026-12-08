@@ -1,7 +1,7 @@
 {
   "name": "pi-extension-bundle",
   "version": "0.1.0",
-  "description": "Pi coding agent extension bundle: Google Antigravity ACP provider and Mistral Vibe multi-key pool",
+  "description": "Pi coding agent extension bundle: Google Antigravity ACP provider, Cognition Devin ACP/Proxy provider, and Mistral Vibe multi-key pool",
   "private": false,
   "license": "MIT",
   "type": "module",
@@ -18,6 +18,7 @@
   "pi": {
     "extensions": [
       "./pi-antigravity-acp/lib/index.js",
+      "./pi-devin-acp/lib/index.js",
       "./pi-mistral-pool/lib/index.js"
     ]
   },
@@ -26,7 +27,7 @@
     "@earendil-works/pi-coding-agent": "*"
   },
   "scripts": {
-    "build": "npm --prefix pi-antigravity-acp run build",
-    "test": "npm --prefix pi-antigravity-acp test && npm --prefix pi-mistral-pool test"
+    "build": "npm --prefix pi-antigravity-acp run build && npm --prefix pi-devin-acp run build",
+    "test": "npm --prefix pi-antigravity-acp test && npm --prefix pi-devin-acp test && npm --prefix pi-mistral-pool test"
   }
 }

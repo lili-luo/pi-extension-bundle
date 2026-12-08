@@ -1,0 +1,48 @@
+{
+  "name": "pi-devin-acp",
+  "version": "0.3.0",
+  "description": "Pi Coding Agent extension provider for Cognition Devin: dual-engine ACP (devin acp) and direct Connect-RPC proxy (Pi runs every tool), full dynamic model catalog with per-model context windows and 7-level reasoning efforts, multi-account pool with automatic failover, real-time plan quota, and /devin TUI commands.",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "devin",
+    "cognition",
+    "acp",
+    "llm-provider"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/lili-luo/pi-extension-bundle.git",
+    "directory": "pi-devin-acp"
+  },
+  "homepage": "https://github.com/lili-luo/pi-extension-bundle/tree/main/pi-devin-acp#readme",
+  "license": "MIT",
+  "type": "module",
+  "main": "./lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./package.json": "./package.json"
+  },
+  "pi": {
+    "extensions": [
+      "./lib/index.js"
+    ]
+  },
+  "engines": {
+    "node": ">=22.19"
+  },
+  "files": [
+    "lib",
+    "README.md",
+    "LICENSE"
+  ],
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "node scripts/build.mjs --check",
+    "test": "node --import ./scripts/esm-node-path.mjs --test --test-concurrency=1 tests/*.test.mjs"
+  }
+}
