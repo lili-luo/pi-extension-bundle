@@ -2,22 +2,22 @@
 
 面向 [Pi Coding Agent](https://pi.dev)（`@earendil-works/pi-coding-agent >= 1.7.0`）的**百度搭子（DuMate）**一级模型扩展。直连官方网关 `https://dumate-svc.baidu.com/gateway/apis/v1/chat/completions`，使用个人百度账号积分，零 Playwright / 外部运行时依赖。
 
-> **English Overview:** First-class Baidu DuMate provider extension for Pi Coding Agent (`pi-coding-agent >= 1.7.0`). Features a pruned 15-model live-synced catalog (12 unique direct models + 3 official auto tiers `text.L0/L1/L2`), exact per-family `thinkingLevelMap`, smart HTTP 429 failover (`deepseek-v41-flash` → `dm-auto-model/text.L0`), per-index parallel tool-call streaming, tool-result image support with safe fallback, zero-Playwright Chrome CDP login, daily check-in, Growth Plan automation, isolated `~/.pi/agent/dumate` storage, explicit `/dumate import-dsh` migration, and `/dumate` interactive TUI commands.
+> **English Overview:** First-class Baidu DuMate provider extension for Pi Coding Agent (`pi-coding-agent >= 1.7.0`). Features a clean 12-model real-ID catalog (filtering out redundant `dm-auto-model/*` wrappers and deprecated aliases), transparent dual-bucket 429 failover (`deepseek-v41-flash` preferring the non-throttled L0 bucket + `qwen4-max` / `kimi-k31` failover), exact per-family `thinkingLevelMap`, per-index parallel tool-call streaming, tool-result image support with safe fallback, zero-Playwright Chrome CDP login, daily check-in, Growth Plan automation, isolated `~/.pi/agent/dumate` storage, explicit `/dumate import-dsh` migration, and `/dumate` interactive TUI commands.
 
 ## 核心特性
 
-- **精简 15 款有效模型（按实测输出积分排序）**：自动拉取网关 `/v1/models`，过滤内部任务槽、已下线兜底马甲（`glm-5`、`deepseek-v4-flash-0731`、`qwen2.5-vl-32b-instruct`、`ernie-4.5-turbo-vl-32k`、`qwen3.5-397b-a17b`）与重复多模态路由（`model-text`、`model-mm`、`dm-auto-model/mm.L*`），只保留 **12 款独立直连模型 + 3 档官方自动文本路由**。
-- **智能 429 限流无感切换**：百度搭子按请求 ID 独立计限流桶；当直连 `deepseek-v41-flash` 触发长冷却 HTTP 429 时，自动无感回退到同后端的 `dm-auto-model/text.L0`（同样实跑 `deepseek-v4.1-flash-low-latency-1017`、同为 `2 pt/k`，且额外支持工具回图），并记录冷却期避免重复撞 429；可通过 `/dumate fallback off` 关闭。
+- **精简 12 款真实模型 ID（按实测输出积分排序）**：自动拉取网关 `/v1/models`，过滤内部任务槽、表面自动路由马甲（`dm-auto-model/*`、`model-text`、`model-mm`）与已下线兜底马甲（`glm-5`、`deepseek-v4-flash-0731`、`qwen2.5-vl-32b-instruct`、`ernie-4.5-turbo-vl-32k`、`qwen3.5-397b-a17b`），界面只保留 **12 个清晰真实的模型 ID**，绝无重复项。
+- **底层透明路由与 429 双通道无感切换**：选择 `deepseek-v41-flash` 时底层自动优先走同后端官方 L0 通道（`dm-auto-model/text.L0`，实跑 `deepseek-v4.1-flash-low-latency-1017`、同费率 `2 pt/k`、不易 429 且支持工具回图）；`deepseek-v41-flash`、`qwen4-max`、`kimi-k31` 任一通道触发长冷却 HTTP 429 时自动无感切到同后端备用通道，并记录冷却期避免重复撞 429；可通过 `/dumate fallback off` 关闭。
 - **精确思考档位映射（`thinkingLevelMap`）**：按后端模型族精准映射 Pi 思考档位：
-  - `deepseek-v4-pro` / `deepseek-v41-flash` / `dm-auto-model/text.L0`：`off` / `high` / `max`
+  - `deepseek-v4-pro` / `deepseek-v41-flash`：`off` / `high` / `max`
   - `glm-53` / `glm-53-flash`：常开深度思考 `low` / `medium` / `high`
-  - `kimi-k31` / `dm-auto-model/text.L1`：可关闭 `off` / `low` / `medium` / `high`
-  - `qwen38-flash` / `qwen3.8-max` / `qwen4-max` / `dm-auto-model/text.L2` / `qwen3.5-35b-a3b` / `qwen3.5-27b` / `doubao-seed-2-0-pro` / `kimi-k3`：开关 `off` / `on`（关闭思考时显式下发 `reasoning_effort: "none"` + `thinking: { type: "disabled" }`）
+  - `kimi-k31`：可关闭 `off` / `low` / `medium` / `high`
+  - `qwen38-flash` / `qwen3.8-max` / `qwen4-max` / `qwen3.5-35b-a3b` / `qwen3.5-27b` / `doubao-seed-2-0-pro` / `kimi-k3`：开关 `off` / `on`（关闭思考时显式下发 `reasoning_effort: "none"` + `thinking: { type: "disabled" }`）
 - **Pi 原生流式优化**：支持并行多工具调用独立流式 JSON 解析（`parseStreamingJson` 累计缓冲）、思考块切正文时提前收起、`tool_result` 图片仅向声明支持的模型发送（其余自动安全降级文本占位，避免编码看图 400）、缓存/推理 token 精确统计、`onPayload` / `onResponse` / `onProviderStreamEvent` 钩子与瞬态错误指数退避重试。
 - **多种登录方式与隔离存储**：支持临时 Chrome 窗口一键登录（纯 CDP 零 Playwright 依赖）、粘贴 Cookie 校验保存（`0600`）、`DUMATE_COOKIE` 环境变量及只读百度搭子桌面端会话。默认存储在 `~/.pi/agent/dumate`（支持 `PI_DUMATE_HOME` / `PI_CODING_AGENT_DIR`），**绝不自动读取 `~/.dsh`**，可按需通过 `/dumate import-dsh` 单向导入。
 - **每日签到与成长计划**：支持启动静默签到（可关）以及手动 `/dumate growth` 查看「搭子充能计划」任务、以 `qwen3.5-35b-a3b`（约 `0.01` 积分）自动完成网页任务并抽奖。
 
-## 模型目录（15 款）
+## 模型目录（12 款真实模型）
 
 | 模型 ID | 展示名 | 输出费率 | 上下文 / 输出 | 视觉 / 工具图 | 思考档位 | 说明 |
 |---|---|---|---|---|---|---|
@@ -29,13 +29,10 @@
 | `glm-53-flash` | GLM-5.3 Flash | `0.111 pt/k` | 1M / 128K | 视觉 | 常开 `low/med/high` | 视觉深度思考 |
 | `doubao-seed-2-0-pro` | 豆包 Seed 2.0 Pro | `0.198 pt/k` | 200K / 32K | 视觉 + 工具图 | `off / on` | 豆包主力 |
 | `qwen3.8-max` | Qwen3.8-Max | `1.91 pt/k` | 983K / 128K | 视觉 + 工具图 | `off / on` | 高质量通用 |
-| `deepseek-v41-flash` | DeepSeek-V4.1 Flash | `2 pt/k` | 1M / 384K | 视觉 | `off / high / max` | 429 自动切 `text.L0` |
-| `dm-auto-model/text.L0` | DeepSeek-V4.1 Flash · 自动 L0 | `2 pt/k` | 1M / 384K | 视觉 + 工具图 | `off / high / max` | 官方 L0，实跑 V4.1 Flash，独立限流桶 |
+| `deepseek-v41-flash` | DeepSeek-V4.1 Flash | `2 pt/k` | 1M / 384K | 视觉 + 工具图 | `off / high / max` | 底层优先 L0 独立桶 + 429 双通道回退 |
 | `kimi-k3` | Kimi K3 | `6.23 pt/k` | 1M / 1M | 视觉 | `off / on` | 长输出 |
-| `dm-auto-model/text.L2` | Qwen4-Max · 自动 L2 | `15 pt/k` | 983K / 128K | 视觉 + 工具图 | `off / on` | 官方 L2，实跑 Qwen4-Max |
-| `qwen4-max` | Qwen4-Max | `15 pt/k` | 983K / 128K | 视觉 + 工具图 | `off / on` | 旗舰千问 |
-| `dm-auto-model/text.L1` | Kimi-K3.1 Pro · 自动 L1 | `31.26 pt/k` | 1M / 128K | 视觉 + 工具图 | `off / low/med/high` | 官方 L1，实跑 Kimi-K3.1 Pro |
-| `kimi-k31` | Kimi K3.1 Pro | `31.26 pt/k` | 1M / 128K | 视觉 + 工具图 | `off / low/med/high` | 旗舰 Kimi |
+| `qwen4-max` | Qwen4-Max | `15 pt/k` | 983K / 128K | 视觉 + 工具图 | `off / on` | 旗舰千问（429 自动回退 L2） |
+| `kimi-k31` | Kimi K3.1 Pro | `31.26 pt/k` | 1M / 128K | 视觉 + 工具图 | `off / low/med/high` | 旗舰 Kimi（429 自动回退 L1） |
 
 ## 安装
 

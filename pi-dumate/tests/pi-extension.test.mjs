@@ -120,8 +120,8 @@ test('streamSimple handles parallel tool calls, cumulative streaming JSON, hooks
 
     const streamSimple = createPiStreamSimple({ runtime: rt, maxRetries: 0 })
     const model = {
-      id: 'dm-auto-model/text.L0',
-      name: 'DeepSeek-V4.1 Flash · 自动 L0',
+      id: 'deepseek-v41-flash',
+      name: 'DeepSeek-V4.1 Flash',
       api: DUMATE_PI_API,
       provider: 'dumate',
       baseUrl: 'https://dumate-svc.baidu.com/gateway/apis/v1',
@@ -188,9 +188,9 @@ test('streamSimple handles parallel tool calls, cumulative streaming JSON, hooks
     assert.equal(finalMsg.usage.reasoning, 10)
     assert.equal(rt.status().observedBackends[0].realModel, 'deepseek-v4.1-flash-low-latency-1017')
 
-    // On a model without supportsToolImage (`deepseek-v41-flash`), tool-result image degrades safely to text
+    // On a model without supportsToolImage (`qwen3.5-35b-a3b`), tool-result image degrades safely to text
     // and omitted `options.reasoning` materializes explicit `reasoning_effort: "none"` for switchable models
-    const nonToolImgModel = { ...model, id: 'deepseek-v41-flash' }
+    const nonToolImgModel = { ...model, id: 'qwen3.5-35b-a3b' }
     const s2 = streamSimple(nonToolImgModel, transcript, {})
     for await (const _ of s2) { /* drain */ }
     const toolMsg2 = capturedBodies[1].messages.find(m => m.role === 'tool')
@@ -204,7 +204,7 @@ test('streamSimple handles parallel tool calls, cumulative streaming JSON, hooks
   }
 })
 
-test('smart 429 failover reroutes deepseek-v41-flash -> dm-auto-model/text.L0 and remembers cooldown', async () => {
+test('smart 429 failover routes deepseek-v41-flash via text.L0 primary and fails over to backup wire id on 429', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'pi-dumate-failover-'))
   try {
     const requestedModels = []
@@ -226,7 +226,7 @@ test('smart 429 failover reroutes deepseek-v41-flash -> dm-auto-model/text.L0 an
         fetchImpl: async (_url, init) => {
           const body = JSON.parse(String(init.body))
           requestedModels.push(body.model)
-          if (body.model === 'deepseek-v41-flash') {
+          if (body.model === 'dm-auto-model/text.L0') {
             return new Response(
               JSON.stringify({ error: { code: 'user_rate_limit_exceeded', message: '用户级限流' } }),
               { status: 429, headers: { 'guard-retry-after-ms': '3300000' } },
@@ -258,35 +258,35 @@ test('smart 429 failover reroutes deepseek-v41-flash -> dm-auto-model/text.L0 an
     }
     const ctx = { messages: [{ role: 'user', content: '回复好', timestamp: 1 }] }
 
-    // Turn 1: hits 429 on deepseek-v41-flash -> seamlessly falls back to dm-auto-model/text.L0
+    // Turn 1: primary wire `dm-auto-model/text.L0` hits 429 -> seamlessly falls back to `deepseek-v41-flash`
     const s1 = streamSimple(model, ctx, {})
     for await (const _ of s1) { /* drain */ }
     const r1 = await s1.result()
     assert.equal(r1.stopReason, 'stop')
     assert.equal(r1.content[0].text, '好')
-    assert.deepEqual(requestedModels, ['deepseek-v41-flash', 'dm-auto-model/text.L0'])
+    assert.deepEqual(requestedModels, ['dm-auto-model/text.L0', 'deepseek-v41-flash'])
     assert.equal(fallbackNotices.length, 1)
     assert.equal(fallbackNotices[0].reason, 'rate-limit-429')
-    assert.equal(fallbackNotices[0].toModel, 'dm-auto-model/text.L0')
+    assert.equal(fallbackNotices[0].toModel, 'deepseek-v41-flash')
 
-    // Turn 2 (within cooldown window): proactively goes straight to dm-auto-model/text.L0 without hitting 429
+    // Turn 2 (within cooldown window): proactively goes straight to backup wire id without hitting 429
     nowMs += 60_000
     const s2 = streamSimple(model, ctx, {})
     for await (const _ of s2) { /* drain */ }
     const r2 = await s2.result()
     assert.equal(r2.stopReason, 'stop')
-    assert.deepEqual(requestedModels, ['deepseek-v41-flash', 'dm-auto-model/text.L0', 'dm-auto-model/text.L0'])
+    assert.deepEqual(requestedModels, ['dm-auto-model/text.L0', 'deepseek-v41-flash', 'deepseek-v41-flash'])
     assert.equal(fallbackNotices.length, 2)
     assert.equal(fallbackNotices[1].reason, 'cooldown-active')
 
-    // Turn 3 (after disabling fallback): surfaces 429 error with text.L0 hint
+    // Turn 3 (after disabling fallback): surfaces 429 error cleanly
     nowMs += 4_000_000
     rt.configure({ autoFallbackOnRateLimit: false })
     const s3 = streamSimple(model, ctx, {})
     for await (const _ of s3) { /* drain */ }
     const r3 = await s3.result()
     assert.equal(r3.stopReason, 'error')
-    assert.match(r3.errorMessage, /dm-auto-model\/text\.L0/)
+    assert.match(r3.errorMessage, /用户级限流/)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -384,18 +384,18 @@ test('registerDumateExtension wires 15 models, /dumate commands, import-dsh, and
     const mock = makeMockPi()
     const bridge = registerDumateExtension(mock.pi, rt, { config: cfg, configPath })
 
-    // Provider registered with 15 pruned models
+    // Provider registered with 12 clean real models
     const prov = mock.providers.get('dumate')
     assert.ok(prov)
-    assert.equal(prov.models.length, 15)
-    assert.equal(buildPiModels(rt).length, 15)
-    const textL0 = prov.models.find(m => m.id === 'dm-auto-model/text.L0')
-    assert.equal(textL0.reasoning, true)
-    assert.equal(textL0.thinkingLevelMap.max, 'max')
+    assert.equal(prov.models.length, 12)
+    assert.equal(buildPiModels(rt).length, 12)
+    const flashModel = prov.models.find(m => m.id === 'deepseek-v41-flash')
+    assert.equal(flashModel.reasoning, true)
+    assert.equal(flashModel.thinkingLevelMap.max, 'max')
 
     // Offline refreshModels does not hit network
     const offlineModels = await prov.refreshModels({ allowNetwork: false, signal: new AbortController().signal })
-    assert.equal(offlineModels.length, 15)
+    assert.equal(offlineModels.length, 12)
 
     // Command & completions registered
     const cmd = mock.commands.get('dumate')
@@ -419,10 +419,10 @@ test('registerDumateExtension wires 15 models, /dumate commands, import-dsh, and
     assert.match(statuses.get('dumate') ?? '', /✓签到/)
 
     // /dumate models only + reset
-    await bridge.handleCommand('models only qwen3.5-35b-a3b dm-auto-model/text.L0', ctx)
+    await bridge.handleCommand('models only qwen3.5-35b-a3b deepseek-v41-flash', ctx)
     assert.equal(mock.providers.get('dumate').models.length, 2)
     await bridge.handleCommand('models reset', ctx)
-    assert.equal(mock.providers.get('dumate').models.length, 15)
+    assert.equal(mock.providers.get('dumate').models.length, 12)
 
     // /dumate fallback off
     await bridge.handleCommand('fallback off', ctx)
@@ -545,9 +545,9 @@ test('Pi runtime guards warmup generation/dispose, records fallback 429 cooldown
     for await (const _ of s429) { /* drain */ }
     const r429 = await s429.result()
     assert.equal(r429.stopReason, 'error')
-    assert.deepEqual(hookModels, ['deepseek-v41-flash', 'dm-auto-model/text.L0'])
-    assert.ok(rt3.getCooldown('deepseek-v41-flash'))
+    assert.deepEqual(hookModels, ['dm-auto-model/text.L0', 'deepseek-v41-flash'])
     assert.ok(rt3.getCooldown('dm-auto-model/text.L0'))
+    assert.ok(rt3.getCooldown('deepseek-v41-flash'))
 
     // 4. models disable with stale removed ID in config must not reset to all models
     const cfgPath = getDumateConfigPath(dir)

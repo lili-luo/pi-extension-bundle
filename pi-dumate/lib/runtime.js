@@ -9,7 +9,7 @@
  */
 import { buildCookieHeader, cachedTokenInfo, claimDailyBonus, DEFAULT_GATEWAY_URL, DUMATE_UA, fetchAccountLabel, fetchDailyBonusInfo, fetchGatewayModels, fetchGatewayToken, fetchPointsOverview, inspectDesktopPresence, invalidateGatewayToken, loadDumateCredentials, parseCookieString, resolveGatewayUrl, } from "./auth.js";
 import { abortBrowserLogin, loginWithBrowser, } from "./browser-login.js";
-import { discoverDumateCatalog, normalizeDumateRequestBody, RATE_LIMIT_FALLBACK_MAP, reasoningSpecFor, } from "./catalog.js";
+import { canonicalModelId, discoverDumateCatalog, fallbackWireModelId, normalizeDumateRequestBody, RATE_LIMIT_FALLBACK_MAP, reasoningSpecFor, resolveWireModelId, wireSupportsToolImage, } from "./catalog.js";
 import { clearSavedSession, getDumateCatalogCachePath, getDumateHomeDir, getDumateSessionPath, importFromDsh, readSavedSession, writeCatalogCache, writeSavedSession, } from "./config.js";
 import { drawGrowthLottery, fetchGrowthPlan, runAutomatableGrowthTasks, runGrowthAutoCycle, } from "./growth-plan.js";
 import { OpenAiSseParser } from "./sse.js";
@@ -76,13 +76,10 @@ function classifyFailureCode(status, text) {
         return 'SERVER';
     return 'PROVIDER_ERROR';
 }
-function formatCooldownHint(ms, nowMs, modelId) {
+function formatCooldownHint(ms, nowMs) {
     const duration = formatDuration(ms);
     const clock = formatClock(ms, nowMs);
-    const alt = modelId?.toLowerCase() === 'deepseek-v41-flash'
-        ? 'DeepSeek-V4.1 Flash · 自动 L0（dm-auto-model/text.L0，独立限流桶）或 Qwen3.8-Flash / Qwen3.8-Max'
-        : 'Qwen3.8-Flash / Qwen3.8-Max / Qwen3.5 等可用模型';
-    return `预计冷却约 ${duration}（约 ${clock} 恢复），可先切换 ${alt}`;
+    return `预计冷却约 ${duration}（约 ${clock} 恢复），可先切换 Qwen3.8-Flash / Qwen3.8-Max / Qwen3.5 等可用模型`;
 }
 async function errorFromResponse(response, nowMs, modelId) {
     const text = (await response.text().catch(() => '')).slice(0, 400);
@@ -93,7 +90,7 @@ async function errorFromResponse(response, nowMs, modelId) {
         ? `百度搭子 HTTP ${status}：${detail}`
         : `百度搭子 HTTP ${status}`;
     if (status === 429 && retryAfterMs !== undefined && retryAfterMs >= LONG_COOLDOWN_MS) {
-        message = `百度搭子触发用户级限流（HTTP 429），${formatCooldownHint(retryAfterMs, nowMs, modelId)}`;
+        message = `百度搭子触发用户级限流（HTTP 429），${formatCooldownHint(retryAfterMs, nowMs)}`;
     }
     return new DumateError(message, classifyFailureCode(status, text), {
         ...(status >= 100 && status <= 599 ? { status } : {}),
@@ -357,26 +354,27 @@ export class DumateRuntime {
     allModels() {
         return this.discoverCatalog().models;
     }
-    /** Visible models honoring `enabledModelIds` (falls back to all when none match). */
+    /** Visible models honoring `enabledModelIds` (normalizing legacy auto-tier aliases; falls back to all when none match). */
     models() {
         const all = this.allModels();
-        const enabled = this.config.enabledModelIds;
+        const enabled = this.config.enabledModelIds.map(canonicalModelId);
         if (enabled.length === 0)
             return all;
         const allow = new Set(enabled);
         const filtered = all.filter(model => allow.has(model.id));
         return filtered.length > 0 ? filtered : all;
     }
-    /** Resolve one model by id, synthesizing a safe fallback when absent from catalog. */
+    /** Resolve one model by id (normalizing legacy auto-tier aliases), synthesizing a safe fallback when absent. */
     find(id) {
-        const matched = this.allModels().find(model => model.id === id);
+        const canonical = canonicalModelId(id);
+        const matched = this.allModels().find(model => model.id === canonical);
         if (matched !== undefined)
             return matched;
-        const spec = reasoningSpecFor(id);
+        const spec = reasoningSpecFor(canonical);
         return {
-            id,
-            name: id,
-            rawLabel: id,
+            id: canonical,
+            name: canonical,
+            rawLabel: canonical,
             contextWindow: 200_000,
             maxTokens: 32_000,
             supportsImage: false,
@@ -441,7 +439,7 @@ export class DumateRuntime {
             ...this.config,
             ...patch,
             enabledModelIds: patch.enabledModelIds !== undefined
-                ? [...new Set(patch.enabledModelIds.map(id => id.trim()).filter(Boolean))]
+                ? [...new Set(patch.enabledModelIds.map(id => canonicalModelId(id)).filter(Boolean))]
                 : [...this.config.enabledModelIds],
         };
         if (patch.manualCookie !== undefined && patch.manualCookie !== prevManualCookie) {
@@ -812,35 +810,36 @@ export class DumateRuntime {
         if (isSignalAborted(input.signal)) {
             throw new DumateError('百度搭子请求已取消', 'ABORTED');
         }
-        const requestedId = input.model;
+        const requestedId = canonicalModelId(input.model);
+        const primaryWire = resolveWireModelId(requestedId);
         const fallbackCandidate = this.config.autoFallbackOnRateLimit
-            ? RATE_LIMIT_FALLBACK_MAP[requestedId.toLowerCase()]
+            ? fallbackWireModelId(primaryWire)
             : undefined;
-        let effectiveModelId = requestedId;
+        let effectiveModelId = primaryWire;
         let usedFallback = false;
-        // Proactive failover when requested model is already known to be in 429 cooldown
+        // Proactive failover when primary wire route is already known to be in 429 cooldown
         if (fallbackCandidate !== undefined) {
-            const activeCooldown = this.getCooldown(requestedId);
+            const activeCooldown = this.getCooldown(primaryWire);
             const fallbackCooldown = this.getCooldown(fallbackCandidate);
             if (activeCooldown !== undefined && fallbackCooldown === undefined) {
                 effectiveModelId = fallbackCandidate;
                 usedFallback = true;
                 this.deps.onFallbackNotice?.({
-                    fromModel: requestedId,
+                    fromModel: primaryWire,
                     toModel: fallbackCandidate,
                     reason: 'cooldown-active',
                     retryAfterMs: activeCooldown.remainingMs,
                 });
-                this.deps.log?.info?.(`dumate failover (cooldown active): ${requestedId} -> ${fallbackCandidate}`);
+                this.deps.log?.info?.(`dumate failover (cooldown active): ${primaryWire} -> ${fallbackCandidate}`);
             }
         }
         const executeRequest = async (targetModelId) => {
-            const model = this.find(targetModelId);
+            const model = this.find(requestedId);
             let payload = projectChatPayload({
                 model: targetModelId,
                 modelCap: model.maxTokens,
                 supportsImage: model.supportsImage,
-                supportsToolImage: model.supportsToolImage,
+                supportsToolImage: wireSupportsToolImage(targetModelId, model.supportsToolImage),
                 ...(model.reasoningSpec !== undefined ? { reasoningSpec: model.reasoningSpec } : {}),
                 ...(input.system !== undefined ? { system: input.system } : {}),
                 messages: input.messages,

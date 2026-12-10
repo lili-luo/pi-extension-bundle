@@ -8,12 +8,16 @@ import { buildCookieHeader, decryptCookiePayload, parseCookieString, resolveMode
 import { findBrowser } from '../lib/browser-login.js'
 import {
   buildPiThinkingLevelMap,
+  canonicalModelId,
   discoverDumateCatalog,
   discoverDumateModels,
+  fallbackWireModelId,
   importGatewayModels,
   normalizeDumateRequestBody,
   RATE_LIMIT_FALLBACK_MAP,
   reasoningSpecFor,
+  resolveWireModelId,
+  wireSupportsToolImage,
 } from '../lib/catalog.js'
 import {
   baiduSessionCookies,
@@ -31,27 +35,33 @@ import {
 import { parseGrowthGroups, runGrowthAutoCycle } from '../lib/growth-plan.js'
 import { OpenAiSseParser } from '../lib/sse.js'
 
-test('pruned built-in roster exposes exactly 15 unique/auto models ordered by output rate', () => {
+test('pruned built-in roster exposes exactly 12 clean real models ordered by output rate', () => {
   const models = discoverDumateModels({ userDataDir: '/definitely/missing/dumate', showRate: true })
-  assert.equal(models.length, 15)
+  assert.equal(models.length, 12)
   assert.equal(models[0].id, 'qwen3.5-35b-a3b')
   assert.match(models[0].name, /0\.037pt\/k/)
   assert.equal(models[0].supportsImage, true)
 
-  const textL0 = models.find(m => m.id === 'dm-auto-model/text.L0')
-  assert.ok(textL0)
-  assert.equal(textL0.supportsToolImage, true)
-  assert.equal(textL0.reasoning, true)
-  assert.equal(textL0.pointsPer1kOut, 2)
-  assert.equal(textL0.realBackend, 'deepseek-v4.1-flash-low-latency-1017')
+  const flash = models.find(m => m.id === 'deepseek-v41-flash')
+  assert.ok(flash)
+  assert.equal(flash.supportsToolImage, true)
+  assert.equal(flash.reasoning, true)
+  assert.equal(flash.pointsPer1kOut, 2)
 
-  assert.equal(models.find(m => m.id === 'dm-auto-model/text.L2')?.pointsPer1kOut, 15)
-  assert.equal(models.find(m => m.id === 'dm-auto-model/text.L1')?.pointsPer1kOut, 31.26)
-  assert.equal(RATE_LIMIT_FALLBACK_MAP['deepseek-v41-flash'], 'dm-auto-model/text.L0')
+  assert.equal(resolveWireModelId('deepseek-v41-flash'), 'dm-auto-model/text.L0')
+  assert.equal(fallbackWireModelId('dm-auto-model/text.L0'), 'deepseek-v41-flash')
+  assert.equal(RATE_LIMIT_FALLBACK_MAP['qwen4-max'], 'dm-auto-model/text.L2')
+  assert.equal(RATE_LIMIT_FALLBACK_MAP['kimi-k31'], 'dm-auto-model/text.L1')
+  assert.equal(canonicalModelId('dm-auto-model/text.L0'), 'deepseek-v41-flash')
+  assert.equal(wireSupportsToolImage('dm-auto-model/text.L0', true), true)
+  assert.equal(wireSupportsToolImage('deepseek-v41-flash', true), false)
 
   for (const hidden of [
     'model-text',
     'model-mm',
+    'dm-auto-model/text.L0',
+    'dm-auto-model/text.L1',
+    'dm-auto-model/text.L2',
     'dm-auto-model/mm.L0',
     'dm-auto-model/mm.L1',
     'dm-auto-model/mm.L2',
@@ -61,7 +71,7 @@ test('pruned built-in roster exposes exactly 15 unique/auto models ordered by ou
     'ernie-4.5-turbo-vl-32k',
     'qwen3.5-397b-a17b',
   ]) {
-    assert.equal(models.some(m => m.id === hidden), false, `expected redundant alias ${hidden} to be pruned`)
+    assert.equal(models.some(m => m.id === hidden), false, `expected surface/redundant alias ${hidden} to be pruned`)
   }
 })
 
@@ -82,16 +92,17 @@ test('live /v1/models import filters internal, gated, and redundant alias entrie
     { id: 'dm-auto-model/text.L0', limit: { input: 1000000, output: 384000 }, modalities: { input: ['text', 'image'], output: ['text'], tool_result: ['text', 'image'] }, thinking: { mode: 'never' } },
   ]
   const filtered = importGatewayModels(sample)
-  assert.deepEqual(filtered.map(m => m.id), ['qwen4-max', 'dm-auto-model/text.L0'])
-  assert.equal(filtered.find(m => m.id === 'dm-auto-model/text.L0')?.supportsToolImage, true)
+  assert.deepEqual(filtered.map(m => m.id), ['qwen4-max'])
+  assert.equal(filtered.find(m => m.id === 'qwen4-max')?.supportsToolImage, true)
 
   const gatedAllowed = importGatewayModels(sample, { allowGated: true })
   assert.equal(gatedAllowed.some(m => m.id === 'glm-54'), true)
   assert.equal(gatedAllowed.some(m => m.id === 'model-text'), false)
+  assert.equal(gatedAllowed.some(m => m.id === 'dm-auto-model/text.L0'), false)
 
   const cat = discoverDumateCatalog({ liveGatewayModels: sample, showRate: true })
   assert.equal(cat.source, 'gateway-live')
-  assert.equal(cat.models.length, 2)
+  assert.equal(cat.models.length, 1)
 })
 
 test('thinkingLevelMap and normalizeDumateRequestBody align across all four backend families', () => {

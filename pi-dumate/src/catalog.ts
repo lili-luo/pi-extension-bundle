@@ -32,7 +32,7 @@ export interface DumateReasoningSpec {
   wireStyle: 'v41' | 'levels' | 'toggle'
 }
 
-/** Display names for known DuMate models (12 direct models + 3 official auto tiers + gated custom-gateway models). */
+/** Display names for known DuMate models (12 distinct active models + gated custom-gateway models). */
 const NAMES: Record<string, string> = {
   'qwen3.5-35b-a3b': 'Qwen3.5-35B-A3B',
   'qwen3.5-27b': 'Qwen3.5-27B',
@@ -48,10 +48,7 @@ const NAMES: Record<string, string> = {
   'minimax-m4': 'MiniMax M4',
   'ernie-v55-flash-preview': '文心 ERNIE-5.5 Flash',
   'deepseek-v41-flash': 'DeepSeek-V4.1 Flash',
-  'dm-auto-model/text.L0': 'DeepSeek-V4.1 Flash · 自动 L0',
-  'dm-auto-model/text.L2': 'Qwen4-Max · 自动 L2',
   'kimi-k3': 'Kimi K3',
-  'dm-auto-model/text.L1': 'Kimi-K3.1 Pro · 自动 L1',
   'kimi-k31': 'Kimi K3.1 Pro',
 }
 
@@ -70,12 +67,9 @@ export const OUTPUT_RATES: Record<string, number> = {
   'doubao-seed-2-0-pro': 0.198,
   'qwen3.8-max': 1.91,
   'deepseek-v41-flash': 2,
-  'dm-auto-model/text.L0': 2, // routes to deepseek-v4.1-flash
   'kimi-k3': 6.23,
   'qwen4-max': 15,
-  'dm-auto-model/text.L2': 15, // routes to qwen4-max
   'kimi-k31': 31.26,
-  'dm-auto-model/text.L1': 31.26, // routes to kimi-k3.1-pro
 }
 
 /**
@@ -88,31 +82,50 @@ export const INPUT_RATES: Record<string, number> = {
   'qwen38-flash': 0.0275,
   'doubao-seed-2-0-pro': 0.039,
   'deepseek-v41-flash': 0.5,
-  'dm-auto-model/text.L0': 0.5,
   'qwen3.8-max': 0.63,
   'qwen4-max': 5,
-  'dm-auto-model/text.L2': 5,
   'kimi-k31': 5.98,
-  'dm-auto-model/text.L1': 5.98,
 }
 
-/**
- * Gateway `x-dumate-gw-realmodel` when distinct from the request id.
- * Rechecked on 2026-12-10: `text.L0` routes to
- * `deepseek-v4.1-flash-low-latency-1017` (DeepSeek-V4.1 Flash), `text.L2`
- * routes to `qwen4-max` (Qwen4-Max), and `text.L1` routes to `kimi-k3.1-pro`
- * (Kimi-K3.1 Pro). Request ids stay unchanged; the backend suffix can change.
- */
-export const REAL_BACKENDS: Readonly<Record<string, string>> = {
-  'dm-auto-model/text.L0': 'deepseek-v4.1-flash-low-latency-1017',
-  'dm-auto-model/text.L2': 'qwen4-max',
-  'dm-auto-model/text.L1': 'kimi-k3.1-pro',
+const LEGACY_CANONICAL_ID: Readonly<Record<string, string>> = {
+  'dm-auto-model/text.l0': 'deepseek-v41-flash',
+  'dm-auto-model/text.l1': 'kimi-k31',
+  'dm-auto-model/text.l2': 'qwen4-max',
 }
 
-/** Pi model id to retry when the primary id is rate-limited. */
-export const RATE_LIMIT_FALLBACK_MAP: Readonly<Record<string, string>> = {
+/** Preferred gateway wire model id when an official auto-tier bucket provides better quota/tool-image support for the exact same backend. */
+export const PREFERRED_WIRE_MODEL: Readonly<Record<string, string>> = {
   'deepseek-v41-flash': 'dm-auto-model/text.L0',
 }
+
+/** Alternate gateway wire model id to try when the primary wire id is rate-limited. */
+export const RATE_LIMIT_FALLBACK_MAP: Readonly<Record<string, string>> = {
+  'dm-auto-model/text.l0': 'deepseek-v41-flash',
+  'deepseek-v41-flash': 'dm-auto-model/text.L0',
+  'qwen4-max': 'dm-auto-model/text.L2',
+  'dm-auto-model/text.l2': 'qwen4-max',
+  'kimi-k31': 'dm-auto-model/text.L1',
+  'dm-auto-model/text.l1': 'kimi-k31',
+}
+
+/** Map legacy auto-tier ids onto their canonical real model id. */
+export function canonicalModelId(id: string): string {
+  const trimmed = id.trim()
+  return LEGACY_CANONICAL_ID[trimmed.toLowerCase()] ?? trimmed
+}
+
+/** Resolve the preferred gateway wire model id sent in `body.model`. */
+export function resolveWireModelId(modelId: string): string {
+  const canonical = canonicalModelId(modelId)
+  return PREFERRED_WIRE_MODEL[canonical.toLowerCase()] ?? canonical
+}
+
+/** Resolve the alternate gateway wire model id for 429 failover, if any. */
+export function fallbackWireModelId(wireModelId: string): string | undefined {
+  return RATE_LIMIT_FALLBACK_MAP[wireModelId.trim().toLowerCase()]
+}
+
+export const REAL_BACKENDS: Readonly<Record<string, string>> = {}
 
 /**
  * Models backed by the DeepSeek V4/V4.1 reasoning channel on Baidu DuMate.
@@ -138,7 +151,8 @@ const VERIFIED_VISION_MODELS = new Set([
  * Models live-verified on 2026-12-10 to accept and accurately read `image_url`
  * blocks inside `role: "tool"` messages even when `/v1/models` only declares
  * `tool_result: ["text"]`. (`qwen3.5-35b-a3b` is intentionally excluded because
- * it times out on tool-result images.)
+ * it times out on tool-result images; `deepseek-v41-flash` is enabled via its
+ * primary `dm-auto-model/text.L0` wire route.)
  */
 const VERIFIED_TOOL_IMAGE_MODELS = new Set([
   'qwen3.5-27b',
@@ -146,11 +160,19 @@ const VERIFIED_TOOL_IMAGE_MODELS = new Set([
   'qwen38-flash',
   'qwen3.8-max',
   'qwen4-max',
+  'deepseek-v41-flash',
   'kimi-k31',
   'dm-auto-model/text.l0',
   'dm-auto-model/text.l1',
   'dm-auto-model/text.l2',
 ])
+
+/** Whether one concrete gateway wire model id supports `tool_result` images. */
+export function wireSupportsToolImage(wireModelId: string, fallback: boolean): boolean {
+  const lower = wireModelId.trim().toLowerCase()
+  if (lower === 'deepseek-v41-flash') return false
+  return fallback || VERIFIED_TOOL_IMAGE_MODELS.has(lower)
+}
 
 /**
  * Models live-verified on 2026-12-10 to support switchable thinking
@@ -166,12 +188,12 @@ const VERIFIED_SWITCHABLE_THINKING_MODELS = new Set([
 ])
 
 /**
- * Redundant routing aliases and deprecated legacy model ids that Baidu's
- * gateway silently redirects to existing active models (`deepseek-v4.1-flash`
- * or `qwen3.8-flash`). Filtered out so the picker stays clean (12 direct
- * models + 3 official `dm-auto-model/text.L0..L2` auto tiers).
+ * Redundant routing aliases (`dm-auto-model/*`) and deprecated legacy model ids
+ * that Baidu's gateway silently redirects to existing active models. Filtered
+ * out so the picker shows only the 12 clean real model ids while auto-tier
+ * routing & 429 failover happen transparently underneath.
  */
-const REDUNDANT_ALIAS_RE = /^(?:dm-auto-model\/mm\.L\d+|glm-5|deepseek-v4-flash-0731|qwen2\.5-vl-32b-instruct|ernie-4\.5-turbo-vl-32k|qwen3\.5-397b-a17b)$/i
+const REDUNDANT_ALIAS_RE = /^(?:dm-auto-model\/|glm-5$|deepseek-v4-flash-0731$|qwen2\.5-vl-32b-instruct$|ernie-4\.5-turbo-vl-32k$|qwen3\.5-397b-a17b$)/i
 
 /**
  * Models on `/v1/models` that currently return HTTP 400
@@ -284,32 +306,7 @@ const DEFAULT_MODEL_DEFS: ModelSeed[] = [
     contextWindow: 1_000_000,
     maxTokens: 384_000,
     supportsImage: true,
-    supportsToolImage: false,
-    thinking: { mode: 'switchable' },
-  },
-  {
-    id: 'dm-auto-model/text.L0',
-    contextWindow: 1_000_000,
-    maxTokens: 384_000,
-    supportsImage: true,
     supportsToolImage: true,
-  },
-  {
-    id: 'dm-auto-model/text.L1',
-    contextWindow: 1_048_576,
-    maxTokens: 128_000,
-    supportsImage: true,
-    supportsToolImage: true,
-    supportsVideo: true,
-    thinking: { mode: 'switchable', levels: ['low', 'medium', 'high'], default_effort: 'low' },
-  },
-  {
-    id: 'dm-auto-model/text.L2',
-    contextWindow: 983_000,
-    maxTokens: 128_000,
-    supportsImage: true,
-    supportsToolImage: true,
-    supportsVideo: true,
     thinking: { mode: 'switchable' },
   },
   {
@@ -365,7 +362,7 @@ export interface DumateCatalogDiscovery {
 const VALID_LEVELS = new Set<DumateEffortId>(['low', 'medium', 'high'])
 
 function parseThinkingSpec(id: string, raw?: RawThinking): DumateReasoningSpec | undefined {
-  const lower = id.trim().toLowerCase()
+  const lower = canonicalModelId(id).toLowerCase()
   const thinking = raw ?? BUILTIN_THINKING.get(lower)
 
   if (thinking !== undefined && (thinking.mode === 'always' || thinking.mode === 'switchable')) {

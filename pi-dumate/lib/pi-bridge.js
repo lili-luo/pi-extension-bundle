@@ -596,7 +596,7 @@ function formatStatusReport(runtime) {
     }
     const enabledCount = st.availableModels.filter(m => m.enabled).length;
     lines.push(`- 模型目录：${enabledCount}/${st.availableModels.length} 个已启用（来源：${st.catalogSource}${st.catalogSyncedAt ? ` · ${st.catalogSyncedAt.slice(11, 19)}Z` : ''}）`);
-    lines.push(`- 429 智能回退：${st.autoFallbackOnRateLimit ? '开启（deepseek-v41-flash → dm-auto-model/text.L0）' : '关闭'}`);
+    lines.push(`- 429 双通道自动回退：${st.autoFallbackOnRateLimit ? '开启（Flash / Qwen4-Max / Kimi-K3.1 撞 429 自动切换备用通道）' : '关闭'}`);
     lines.push(`- 网关：${st.gatewayUrl}`);
     lines.push(`- 存储目录：${st.homeDir}`);
     if (st.cooldowns.length > 0) {
@@ -845,9 +845,9 @@ export function registerDumateExtension(pi, runtime, configState, options = {}) 
                 'login — 打开浏览器一键登录百度账号',
                 'cookie — 粘贴并校验百度 Cookie',
                 'checkin — 领取今日签到积分',
-                'models — 查看或管理 15 款精简模型',
+                'models — 查看或管理 12 款精简模型',
                 'growth — 搭子充能计划任务与抽奖',
-                'fallback — 开关 429 自动切换 (Flash → L0)',
+                'fallback — 开关 429 双通道自动切换',
                 'import-dsh — 从 ~/.dsh 显式导入搭子会话',
                 'logout — 清除本地已保存会话',
             ]);
@@ -941,7 +941,7 @@ export function registerDumateExtension(pi, runtime, configState, options = {}) 
                     ? false
                     : !runtime.getConfig().autoFallbackOnRateLimit;
             persistPatch({ autoFallbackOnRateLimit: next }, ctx);
-            ctx.ui.notify(`429 自动故障切换（deepseek-v41-flash → dm-auto-model/text.L0）：${next ? '已开启' : '已关闭'}。`, 'info');
+            ctx.ui.notify(`429 双通道自动故障切换（Flash / Qwen4-Max / Kimi-K3.1）：${next ? '已开启' : '已关闭'}。`, 'info');
             return;
         }
         if (cmd === 'gateway') {
