@@ -1,0 +1,47 @@
+{
+  "name": "pi-dumate",
+  "version": "0.2.0",
+  "description": "Pi Coding Agent extension provider for Baidu DuMate (百度搭子): browser or cookie login stored under ~/.pi/agent/dumate, gateway token exchange, live model catalog with Pi thinking-level maps, growth-plan tasks, and OpenAI-compatible SSE parsing.",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "dumate",
+    "baidu",
+    "llm-provider"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/lili-luo/pi-extension-bundle.git",
+    "directory": "pi-dumate"
+  },
+  "homepage": "https://github.com/lili-luo/pi-extension-bundle/tree/main/pi-dumate#readme",
+  "license": "MIT",
+  "type": "module",
+  "main": "./lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./package.json": "./package.json"
+  },
+  "pi": {
+    "extensions": [
+      "./lib/index.js"
+    ]
+  },
+  "engines": {
+    "node": ">=22.19"
+  },
+  "files": [
+    "lib",
+    "README.md",
+    "LICENSE"
+  ],
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "node scripts/build.mjs --check",
+    "test": "node --import ./scripts/esm-node-path.mjs --test --test-concurrency=1 tests/*.test.mjs"
+  }
+}
