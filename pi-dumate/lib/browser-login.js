@@ -78,25 +78,24 @@ function delay(ms, signal) {
     });
 }
 function browserPort(dir, stderr) {
-    const marker = 'ws://127.0.0.1:';
-    const at = stderr.indexOf(marker);
-    if (at >= 0) {
-        let end = at + marker.length;
-        let digits = '';
-        while (end < stderr.length && stderr.charCodeAt(end) >= 48 && stderr.charCodeAt(end) <= 57) {
-            digits += stderr[end];
-            end += 1;
-        }
-        if (digits.length > 0)
-            return Number(digits);
-    }
     try {
-        const port = Number(readFileSync(join(dir, 'DevToolsActivePort'), 'utf8').split('\n')[0]);
-        return Number.isInteger(port) && port > 0 ? port : undefined;
+        const raw = readFileSync(join(dir, 'DevToolsActivePort'), 'utf8');
+        const nl = raw.indexOf('\n');
+        const firstLine = (nl >= 0 ? raw.slice(0, nl) : raw).trim();
+        if (/^\d{1,5}$/.test(firstLine)) {
+            const port = Number(firstLine);
+            if (port >= 1 && port <= 65535)
+                return port;
+        }
     }
-    catch {
-        return undefined;
+    catch { /* DevToolsActivePort may not exist yet */ }
+    const match = /ws:\/\/127\.0\.0\.1:(\d{1,5})(?:\/|\s)/.exec(stderr);
+    if (match?.[1] !== undefined) {
+        const port = Number(match[1]);
+        if (port >= 1 && port <= 65535)
+            return port;
     }
+    return undefined;
 }
 function payloadText(data) {
     if (typeof data === 'string')
@@ -290,7 +289,11 @@ export async function loginWithBrowser(options = {}) {
                     || buildCookieHeader(picked);
                 try {
                     await fetchGatewayToken({ manualCookie: header, force: true });
+                    if (controller.signal.aborted)
+                        throw new Error('百度账号登录已取消');
                     const accountName = await fetchAccountLabel({ manualCookie: header });
+                    if (controller.signal.aborted)
+                        throw new Error('百度账号登录已取消');
                     writeSavedSession(header, accountName, options.sessionPath ?? getDumateSessionPath());
                     invalidateGatewayToken();
                     return {
@@ -299,7 +302,9 @@ export async function loginWithBrowser(options = {}) {
                         message: `已登录百度账号「${accountName}」。会话已保存，可用 /dumate status 查看；需要更换登录态时使用 /dumate cookie`,
                     };
                 }
-                catch {
+                catch (err) {
+                    if (controller.signal.aborted)
+                        throw err instanceof Error ? err : new Error('百度账号登录已取消');
                     options.onProgress?.('会话 Cookie 已经出现，网关还没接受。请在窗口里完成登录，或改用 /dumate cookie');
                 }
             }

@@ -231,9 +231,13 @@ export function projectChatPayload(options) {
             continue;
         }
         if (msg.role === 'tool') {
+            const callId = msg.toolCallId?.trim() ?? '';
+            if (callId.length === 0) {
+                throw new DumateError('工具结果消息缺少有效的 toolCallId', 'PROVIDER_ERROR');
+            }
             outMessages.push({
                 role: 'tool',
-                tool_call_id: msg.toolCallId ?? 'call_0',
+                tool_call_id: callId,
                 content: projectUserOrToolContent(msg.content, options.supportsToolImage),
             });
         }
@@ -292,6 +296,7 @@ export class DumateRuntime {
     liveCatalogSyncedAt;
     warmupTask;
     loginController;
+    accountGeneration = 0;
     disposed = false;
     cooldowns = new Map();
     observedBackends = new Map();
@@ -546,6 +551,10 @@ export class DumateRuntime {
         return await task;
     }
     async runWarmup(options) {
+        const gen = this.accountGeneration;
+        const isStale = () => this.disposed || gen !== this.accountGeneration;
+        if (isStale())
+            return this.status();
         const authOpts = this.authOptions();
         const creds = loadDumateCredentials(authOpts);
         this.checkedAt = new Date(this.now()).toISOString();
@@ -561,11 +570,15 @@ export class DumateRuntime {
         const getBonus = this.deps.fetchDailyBonusInfo ?? fetchDailyBonusInfo;
         try {
             const token = await getToken(authOpts);
+            if (isStale())
+                return this.status();
             this.tokenExpiresAt = token.expiresAt;
             this.expired = false;
             this.lastError = undefined;
         }
         catch (error) {
+            if (isStale())
+                return this.status();
             const message = error instanceof Error ? error.message : String(error);
             this.lastError = message;
             if (isExpiredError(error))
@@ -579,6 +592,8 @@ export class DumateRuntime {
             getBonus(authOpts).catch(() => undefined),
             getModels(this.gatewayOptions()).catch(() => undefined),
         ]);
+        if (isStale())
+            return this.status();
         if (label !== undefined && label.trim().length > 0)
             this.verifiedAccountName = label.trim();
         if (points !== undefined)
@@ -596,9 +611,13 @@ export class DumateRuntime {
             }
             this.deps.onModelsChanged?.();
         }
+        if (isStale())
+            return this.status();
         if (options.runAutoCheckin === true && this.bonusInfo?.hasIssued !== true) {
             await this.checkin().catch(() => undefined);
         }
+        if (isStale())
+            return this.status();
         if (options.runAutoGrowth === true) {
             await this.runGrowthAuto().catch(() => undefined);
         }
@@ -616,6 +635,9 @@ export class DumateRuntime {
         const getLabel = this.deps.fetchAccountLabel ?? fetchAccountLabel;
         const token = await getToken({ manualCookie: header, force: true });
         const accountName = await getLabel({ manualCookie: header }).catch(() => '百度账号');
+        if (this.disposed)
+            throw new DumateError('百度搭子运行时已关闭', 'ABORTED');
+        this.accountGeneration += 1;
         writeSavedSession(header, accountName, this.sessionPath);
         invalidateGatewayToken();
         this.verifiedAccountName = accountName;
@@ -626,6 +648,10 @@ export class DumateRuntime {
     }
     /** Launch temporary Chrome window to sign into Baidu Console and save 0600 session. */
     async loginBrowser(options = {}) {
+        if (this.loginController !== undefined) {
+            throw new DumateError('百度账号登录窗口已经打开，请先在那个窗口里完成登录或运行 /dumate login cancel', 'PROVIDER_ERROR');
+        }
+        const genAtStart = this.accountGeneration;
         const controller = new AbortController();
         const onOuter = () => controller.abort();
         options.signal?.addEventListener('abort', onOuter, { once: true });
@@ -638,6 +664,11 @@ export class DumateRuntime {
                 ...(options.onProgress !== undefined ? { onProgress: options.onProgress } : {}),
             };
             const result = await loginFn(loginOpts);
+            if (this.disposed || controller.signal.aborted || genAtStart !== this.accountGeneration) {
+                clearSavedSession(this.sessionPath);
+                throw new DumateError('百度账号登录已取消', 'ABORTED');
+            }
+            this.accountGeneration += 1;
             this.verifiedAccountName = result.accountName;
             this.expired = false;
             this.lastError = undefined;
@@ -660,6 +691,7 @@ export class DumateRuntime {
     }
     /** Remove saved session and clear cached tokens/state. */
     logout() {
+        this.accountGeneration += 1;
         this.cancelBrowserLogin();
         clearSavedSession(this.sessionPath);
         invalidateGatewayToken();
@@ -752,8 +784,11 @@ export class DumateRuntime {
         const res = fn({
             ...(dshHome !== undefined && dshHome.trim().length > 0 ? { dshHome: dshHome.trim() } : {}),
             targetHome: this.homeDir,
+            targetSessionPath: this.sessionPath,
+            targetCatalogCachePath: this.catalogCachePath,
         });
         if (res.sessionImported) {
+            this.accountGeneration += 1;
             invalidateGatewayToken();
             this.tokenExpiresAt = undefined;
             this.expired = false;
@@ -816,18 +851,24 @@ export class DumateRuntime {
                 ...(input.stop !== undefined ? { stop: input.stop } : {}),
             });
             if (input.onPayload !== undefined) {
-                const replaced = await input.onPayload(payload);
+                const replaced = await input.onPayload(payload, targetModelId);
                 if (replaced !== undefined && replaced !== null && typeof replaced === 'object') {
                     payload = replaced;
                 }
             }
             return await this.postWithRefresh(payload, targetModelId, input.signal, true);
         };
+        const recordLongCooldown = (targetModelId, err) => {
+            if (err instanceof DumateError && err.code === 'RATE_LIMIT' && (err.providerRetryAfterMs ?? 0) >= LONG_COOLDOWN_MS) {
+                this.recordCooldown(targetModelId, err.providerRetryAfterMs);
+            }
+        };
         let response;
         try {
             response = await executeRequest(effectiveModelId);
         }
         catch (error) {
+            recordLongCooldown(effectiveModelId, error);
             // Reactive seamless failover on long HTTP 429 for models with a dedicated fallback bucket
             if (!usedFallback
                 && fallbackCandidate !== undefined
@@ -835,7 +876,6 @@ export class DumateRuntime {
                 && error.code === 'RATE_LIMIT'
                 && (error.providerRetryAfterMs ?? 0) >= LONG_COOLDOWN_MS
                 && !isSignalAborted(input.signal)) {
-                this.recordCooldown(effectiveModelId, error.providerRetryAfterMs);
                 this.deps.onFallbackNotice?.({
                     fromModel: effectiveModelId,
                     toModel: fallbackCandidate,
@@ -845,18 +885,21 @@ export class DumateRuntime {
                 this.deps.log?.info?.(`dumate failover (429): ${effectiveModelId} -> ${fallbackCandidate}`);
                 effectiveModelId = fallbackCandidate;
                 usedFallback = true;
-                response = await executeRequest(effectiveModelId);
+                try {
+                    response = await executeRequest(effectiveModelId);
+                }
+                catch (fallbackError) {
+                    recordLongCooldown(effectiveModelId, fallbackError);
+                    throw fallbackError;
+                }
             }
             else {
-                if (error instanceof DumateError && error.code === 'RATE_LIMIT' && (error.providerRetryAfterMs ?? 0) >= LONG_COOLDOWN_MS) {
-                    this.recordCooldown(effectiveModelId, error.providerRetryAfterMs);
-                }
                 throw error;
             }
         }
         this.observeRealBackend(effectiveModelId, response);
         if (input.onResponse !== undefined) {
-            await input.onResponse(response);
+            await input.onResponse(response, effectiveModelId);
         }
         yield* this.readStream(response, input.signal);
     }
@@ -963,6 +1006,7 @@ export class DumateRuntime {
             throw new DumateError('百度搭子没有返回响应体', 'PROVIDER_ERROR');
         }
         const decoder = new TextDecoder();
+        let finished = false;
         try {
             while (true) {
                 if (isSignalAborted(signal))
@@ -977,10 +1021,17 @@ export class DumateRuntime {
                         throw new DumateError('百度搭子请求已取消', 'ABORTED');
                     if (chunk.type === 'block-start')
                         sawBlock = true;
+                    if (chunk.type === 'finish')
+                        finished = true;
                     if (chunk.type === 'finish' && chunk.reason === 'stop' && !sawBlock) {
                         throw new DumateError('百度搭子返回了空回复', 'EMPTY_RESPONSE');
                     }
                     yield chunk;
+                }
+                if (finished) {
+                    if (!step.done)
+                        await reader.cancel().catch(() => undefined);
+                    break;
                 }
                 if (step.done)
                     break;
@@ -998,11 +1049,12 @@ export class DumateRuntime {
             reader.releaseLock();
         }
     }
-    /** Clean up in-flight browser login and internal resources. */
+    /** Clean up in-flight browser login, invalidate pending warmups, and release resources. */
     dispose() {
         if (this.disposed)
             return;
         this.disposed = true;
+        this.accountGeneration += 1;
         this.cancelBrowserLogin();
     }
 }

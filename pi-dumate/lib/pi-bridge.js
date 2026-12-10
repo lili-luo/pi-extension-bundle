@@ -343,12 +343,13 @@ export function createPiStreamSimple(bridgeOptions) {
                 }
                 const spec = runtime.find(model.id).reasoningSpec;
                 const chatInput = convertPiContextToChatInput(model, context, spec, options);
+                const modelForHook = (effectiveModelId) => (effectiveModelId === model.id ? model : { ...model, id: effectiveModelId });
                 const reqWithHooks = {
                     ...chatInput,
                     ...(options?.onPayload !== undefined
                         ? {
-                            onPayload: async (payload) => {
-                                const replaced = await options.onPayload(payload, model);
+                            onPayload: async (payload, effectiveModelId) => {
+                                const replaced = await options.onPayload(payload, modelForHook(effectiveModelId));
                                 return replaced !== undefined && replaced !== null && typeof replaced === 'object'
                                     ? replaced
                                     : undefined;
@@ -357,8 +358,8 @@ export function createPiStreamSimple(bridgeOptions) {
                         : {}),
                     ...(options?.onResponse !== undefined
                         ? {
-                            onResponse: async (response) => {
-                                await options.onResponse(toProviderResponse(response), model);
+                            onResponse: async (response, effectiveModelId) => {
+                                await options.onResponse(toProviderResponse(response), modelForHook(effectiveModelId));
                             },
                         }
                         : {}),
@@ -413,7 +414,7 @@ export function createPiStreamSimple(bridgeOptions) {
                                     const target = output.content[entry.contentIndex];
                                     if (chunk.id.length > 0)
                                         target.id = chunk.id;
-                                    if (chunk.name !== undefined && chunk.name.length > 0 && target.name.length === 0) {
+                                    if (chunk.name !== undefined && chunk.name.length > 0) {
                                         target.name = chunk.name;
                                     }
                                     if (chunk.argumentsDelta.length > 0) {
@@ -768,8 +769,9 @@ export function registerDumateExtension(pi, runtime, configState, options = {}) 
                 ctx.ui.notify(`未知模型 ID：${targetId}。运行 /dumate models list 查看可用 ID。`, 'warning');
                 return;
             }
-            const current = runtime.getConfig().enabledModelIds;
-            const currentSet = new Set(current.length > 0 ? current : allIds);
+            const allSet = new Set(allIds);
+            const activeIds = runtime.getConfig().enabledModelIds.filter(id => allSet.has(id));
+            const currentSet = new Set(activeIds.length > 0 ? activeIds : allIds);
             if (sub === 'enable')
                 currentSet.add(targetId);
             else

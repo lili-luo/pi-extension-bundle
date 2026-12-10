@@ -349,7 +349,12 @@ export function hasSessionHint(cookies: readonly DumateObservedCookie[]): boolea
  * @param options - source DSH home and destination Pi DuMate home.
  * @returns a summary safe to print. Cookie bytes are never included.
  */
-export function importFromDsh(options?: { dshHome?: string; targetHome?: string }): DshImportResult {
+export function importFromDsh(options?: {
+  dshHome?: string
+  targetHome?: string
+  targetSessionPath?: string
+  targetCatalogCachePath?: string
+}): DshImportResult {
   const sourceHome = resolveHomeInput(options?.dshHome, process.env.DSH_HOME, join(homedir(), '.dsh'))
   const targetHome = options?.targetHome !== undefined && options.targetHome.trim().length > 0
     ? resolveHomeInput(options.targetHome, undefined, getDumateHomeDir())
@@ -362,17 +367,20 @@ export function importFromDsh(options?: { dshHome?: string; targetHome?: string 
     catalogImported: false,
     message: '',
   }
-  if (isInside(sourceHome, targetHome)) {
+  const sourceSession = join(sourceHome, 'storages', 'dsh-llm-dumate', 'session.json')
+  const sourceCatalog = join(sourceHome, 'storages', 'dsh-llm-dumate', 'catalog-cache.json')
+  const targetSession = options?.targetSessionPath !== undefined && options.targetSessionPath.trim().length > 0
+    ? resolve(options.targetSessionPath.trim())
+    : getDumateSessionPath(targetHome)
+  const targetCatalog = options?.targetCatalogCachePath !== undefined && options.targetCatalogCachePath.trim().length > 0
+    ? resolve(options.targetCatalogCachePath.trim())
+    : getDumateCatalogCachePath(targetHome)
+  if (isInside(sourceHome, targetHome) || isInside(sourceHome, targetSession) || isInside(sourceHome, targetCatalog)) {
     return {
       ...base,
       message: `已拒绝写入：目标目录位于 DSH 主目录内（${sourceHome}），未修改源文件`,
     }
   }
-
-  const sourceSession = join(sourceHome, 'storages', 'dsh-llm-dumate', 'session.json')
-  const sourceCatalog = join(sourceHome, 'storages', 'dsh-llm-dumate', 'catalog-cache.json')
-  const targetSession = getDumateSessionPath(targetHome)
-  const targetCatalog = getDumateCatalogCachePath(targetHome)
   if (resolve(targetSession) === resolve(sourceSession) || resolve(targetCatalog) === resolve(sourceCatalog)) {
     return {
       ...base,

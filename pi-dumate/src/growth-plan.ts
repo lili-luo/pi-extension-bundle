@@ -748,10 +748,11 @@ export async function runGrowthAutoCycle(options: GrowthQueryOptions = {}): Prom
   }
   if (pointsDelta !== undefined && pointsDelta > 0) parts.push(`净增 +${pointsDelta} 积分`)
   if (tasksFailedCount > 0) parts.push(`${tasksFailedCount} 项任务失败`)
+  if (lastError.length > 0 && parts.length > 0) parts.push(`部分失败：${lastError}`)
   const hasPhysical = prizesWon.some(p => p.needContact === true)
   if (hasPhysical) parts.push('含实物奖品请前往官网填收货信息')
 
-  const ok = tasksFailedCount === 0 && (drawsCount > 0 || tasksDoneCount > 0 || lastError.length === 0)
+  const ok = tasksFailedCount === 0 && lastError.length === 0
   const message = parts.length > 0
     ? parts.join(' · ')
     : (lastError || '当前暂无可自动执行的任务或剩余抽奖次数')

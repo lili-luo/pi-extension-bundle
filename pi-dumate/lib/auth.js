@@ -257,8 +257,13 @@ async function consoleRequest(path, method, cookies, body) {
     let lastError;
     for (const base of CONSOLE_HOSTS) {
         const hostname = new URL(base).hostname;
+        const cookieHeader = buildCookieHeader(cookies, hostname);
+        if (cookieHeader.length === 0) {
+            lastError = new Error(`百度搭子控制台 ${hostname} 缺少匹配域名的 Cookie`);
+            continue;
+        }
         const headers = {
-            cookie: buildCookieHeader(cookies, hostname) || buildCookieHeader(cookies),
+            cookie: cookieHeader,
             'user-agent': DUMATE_UA,
             accept: 'application/json',
             referer: `${base}/`,
@@ -267,7 +272,7 @@ async function consoleRequest(path, method, cookies, body) {
             headers['content-type'] = 'application/json';
             headers['x-requested-with'] = 'XMLHttpRequest';
             headers.origin = base;
-            const csrf = extractCsrfToken(cookies, hostname) || extractCsrfToken(cookies);
+            const csrf = extractCsrfToken(cookies, hostname);
             if (csrf.length > 0)
                 headers.csrftoken = csrf;
         }
@@ -395,7 +400,10 @@ export async function fetchGatewayToken(options = {}) {
         if (picked.token.length === 0)
             throw new Error('百度搭子未返回网关 token');
         const parsedExp = picked.expiredAt === undefined ? Number.NaN : Date.parse(picked.expiredAt);
-        const expiresAt = Number.isFinite(parsedExp) && parsedExp > Date.now()
+        if (Number.isFinite(parsedExp) && parsedExp <= Date.now()) {
+            throw statusError('百度搭子返回的网关 token 已过期，请重新登录', 401);
+        }
+        const expiresAt = Number.isFinite(parsedExp)
             ? parsedExp
             : Date.now() + TOKEN_TTL_FALLBACK_MS;
         tokenCache.set(key, { token: picked.token, expiresAt });

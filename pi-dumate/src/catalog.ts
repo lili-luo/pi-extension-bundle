@@ -462,9 +462,9 @@ export function buildPiThinkingLevelMap(spec: DumateReasoningSpec): Record<PiThi
     return {
       off: spec.mode === 'switchable' ? 'off' : null,
       minimal: null,
-      low: 'low',
-      medium: 'medium',
-      high: 'high',
+      low: spec.efforts.includes('low') ? 'low' : null,
+      medium: spec.efforts.includes('medium') ? 'medium' : null,
+      high: spec.efforts.includes('high') ? 'high' : null,
       xhigh: null,
       max: null,
     }
@@ -789,9 +789,12 @@ export function normalizeDumateRequestBody(
           delete out.reasoning_effort
         }
       } else if (spec.wireStyle === 'levels') {
-        const mapped = raw === 'max' ? 'high' : raw
-        if (mapped === 'low' || mapped === 'medium' || mapped === 'high') {
-          out.reasoning_effort = mapped
+        const mapped = (raw === 'max' ? 'high' : raw) as DumateEffortId
+        const allowed = spec.efforts.includes(mapped)
+          ? mapped
+          : (spec.efforts.find(e => e !== 'off') ?? undefined)
+        if (allowed === 'low' || allowed === 'medium' || allowed === 'high') {
+          out.reasoning_effort = allowed
           out.thinking = { type: 'enabled' }
           out.enable_thinking = true
         } else {

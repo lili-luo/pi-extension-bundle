@@ -448,3 +448,119 @@ test('registerDumateExtension wires 15 models, /dumate commands, import-dsh, and
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('Pi runtime guards warmup generation/dispose, records fallback 429 cooldown, exits on [DONE], and protects login handle', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-dumate-guards-'))
+  try {
+    // 1. Stale warmup cannot overwrite state or run check-in after dispose()
+    let releaseToken
+    let checkinCalls = 0
+    const rt1 = new DumateRuntime(
+      { ...defaultConfig(), userDataDir: join(dir, 'missing'), manualCookie: 'bce-sessionid=a; bce-user-info=b' },
+      {
+        homeDir: dir,
+        fetchGatewayToken: async () => await new Promise((res) => { releaseToken = () => res({ token: 't', expiresAt: Date.now() + 3600_000, accountName: '旧号', source: 'manual' }) }),
+        fetchAccountLabel: async () => '旧号',
+        claimDailyBonus: async () => { checkinCalls += 1; return { ok: true, message: 'ok', hasIssued: true } },
+      },
+    )
+    const warmupPromise = rt1.warmup({ runAutoCheckin: true })
+    rt1.dispose()
+    releaseToken()
+    await warmupPromise
+    assert.equal(checkinCalls, 0)
+
+    // 2. Second concurrent loginBrowser fails without clearing first login's cancel handle
+    let resolveLogin
+    let firstAborted = false
+    const rt2 = new DumateRuntime(
+      { ...defaultConfig(), userDataDir: join(dir, 'missing') },
+      {
+        homeDir: dir,
+        loginWithBrowser: async (opts) => await new Promise((res, rej) => {
+          opts.signal?.addEventListener('abort', () => { firstAborted = true; rej(new Error('aborted')) }, { once: true })
+          resolveLogin = () => res({ ok: true, accountName: 'A', message: 'ok' })
+        }),
+      },
+    )
+    const login1 = rt2.loginBrowser().catch(() => 'aborted')
+    await assert.rejects(() => rt2.loginBrowser(), /已经打开/)
+    assert.equal(rt2.cancelBrowserLogin(), true)
+    assert.equal(firstAborted, true)
+    assert.equal(await login1, 'aborted')
+    void resolveLogin
+
+    // 3. Stream exits immediately on [DONE] even when HTTP response stream stays open; fallback 429 records cooldown
+    let nowMs = 1_700_000_000_000
+    const hookModels = []
+    let mode = 'open-body'
+    const rt3 = new DumateRuntime(
+      { ...defaultConfig(), userDataDir: join(dir, 'missing'), autoFallbackOnRateLimit: true },
+      {
+        homeDir: dir,
+        now: () => nowMs,
+        fetchGatewayToken: async () => ({ token: 'tok', expiresAt: nowMs + 3600_000, accountName: 'T', source: 'browser' }),
+        fetchImpl: async (_url, init) => {
+          const b = JSON.parse(String(init.body))
+          if (mode === 'both-429') {
+            return new Response(JSON.stringify({ error: { message: 'rate limit' } }), {
+              status: 429,
+              headers: { 'guard-retry-after-ms': b.model === 'deepseek-v41-flash' ? '120000' : '180000' },
+            })
+          }
+          const enc = new TextEncoder()
+          const openStream = new ReadableStream({
+            start(controller) {
+              controller.enqueue(enc.encode('data: {"choices":[{"delta":{"content":"秒回"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'))
+              // Intentionally never call controller.close() to simulate a keep-open proxy
+            },
+          })
+          return new Response(openStream, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+        },
+      },
+    )
+    const streamSimple = createPiStreamSimple({ runtime: rt3, maxRetries: 0 })
+    const model = {
+      id: 'deepseek-v41-flash',
+      name: 'DeepSeek-V4.1 Flash',
+      api: DUMATE_PI_API,
+      provider: 'dumate',
+      baseUrl: 'https://dumate-svc.baidu.com/gateway/apis/v1',
+      reasoning: true,
+      input: ['text', 'image'],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 1_000_000,
+      maxTokens: 384_000,
+    }
+    const sOpen = streamSimple(model, { messages: [{ role: 'user', content: 'hi', timestamp: 1 }] }, {})
+    for await (const _ of sOpen) { /* drain */ }
+    const openRes = await sOpen.result()
+    assert.equal(openRes.stopReason, 'stop')
+    assert.equal(openRes.content[0].text, '秒回')
+
+    mode = 'both-429'
+    const s429 = streamSimple(model, { messages: [{ role: 'user', content: 'hi', timestamp: 1 }] }, {
+      onPayload: async (_p, m) => { hookModels.push(m.id) },
+    })
+    for await (const _ of s429) { /* drain */ }
+    const r429 = await s429.result()
+    assert.equal(r429.stopReason, 'error')
+    assert.deepEqual(hookModels, ['deepseek-v41-flash', 'dm-auto-model/text.L0'])
+    assert.ok(rt3.getCooldown('deepseek-v41-flash'))
+    assert.ok(rt3.getCooldown('dm-auto-model/text.L0'))
+
+    // 4. models disable with stale removed ID in config must not reset to all models
+    const cfgPath = getDumateConfigPath(dir)
+    const staleCfg = { ...defaultConfig(), userDataDir: join(dir, 'missing'), enabledModelIds: ['qwen4-max', 'removed-old-model'] }
+    saveConfigFile(staleCfg, cfgPath)
+    const rt4 = new DumateRuntime(staleCfg, { homeDir: dir })
+    const mock = makeMockPi()
+    const bridge = registerDumateExtension(mock.pi, rt4, { config: staleCfg, configPath: cfgPath })
+    const { ctx, notices } = makeCommandCtx('dumate', false)
+    await bridge.handleCommand('models disable qwen4-max', ctx)
+    assert.match(notices.at(-1)?.msg ?? '', /至少需要保留/)
+    assert.equal(rt4.models().length, 1)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

@@ -285,6 +285,30 @@ test('SSE parser handles reasoning, text, parallel interleaved tool calls, and c
   assert.equal(usage.outputTokens, 30)
   assert.equal(usage.reasoningTokens, 12)
   assert.equal(chunks.at(-1)?.reason, 'tool-calls')
+
+  // Truncated EOF without [DONE] / finish_reason errors and omits incomplete tool calls
+  const trunc = new OpenAiSseParser()
+  const truncChunks = [
+    ...trunc.push('data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c_part","function":{"name":"run","arguments":"{\\"a\\":"}}]}}]}\n\n'),
+    ...trunc.end(),
+  ]
+  assert.equal(truncChunks.some(c => c.type === 'block-end' && c.block.type === 'tool-call'), false)
+  assert.equal(truncChunks.at(-1)?.reason, 'error')
+
+  // Split tool name + missing index correlated by id + split CRLF + interleaved reasoning
+  const split = new OpenAiSseParser()
+  const splitChunks = [
+    ...split.push('data: {"choices":[{"delta":{"reasoning_content":"A"}}]}\r'),
+    ...split.push('\n\r\ndata: {"choices":[{"delta":{"content":"mid"}}]}\n\ndata: {"choices":[{"delta":{"reasoning_content":"B"}}]}\n\n'),
+    ...split.push('data: {"choices":[{"delta":{"tool_calls":[{"id":"c_sp","function":{"name":"get_"}}]}}]}\n\n'),
+    ...split.push('data: {"choices":[{"delta":{"tool_calls":[{"id":"c_sp","function":{"name":"price","arguments":"{\\"k\\":1}"}}]},"finish_reason":"tool_calls"}]}\n\ndata: [DONE]\n\n'),
+    ...split.end(),
+  ]
+  const textEnds = splitChunks.filter(c => c.type === 'block-end' && c.block.type !== 'tool-call').map(c => `${c.block.type}:${c.block.text}`)
+  assert.deepEqual(textEnds, ['reasoning:A', 'text:mid', 'reasoning:B'])
+  const toolEnd = splitChunks.filter(c => c.type === 'block-end' && c.block.type === 'tool-call')
+  assert.equal(toolEnd.length, 1)
+  assert.equal(toolEnd[0].block.name, 'get_price')
 })
 
 test('growth-plan classifies tasks and completes automatable waves with draws', async () => {
