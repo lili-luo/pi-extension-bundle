@@ -346,7 +346,7 @@ test('streamSimple retries transient 502 before visible output and refreshes tok
   }
 })
 
-test('registerDumateExtension wires 15 models, /dumate commands, import-dsh, and footer lifecycle', async () => {
+test('registerDumateExtension wires 8 reliable models, /dumate commands, import-dsh, and footer lifecycle', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'pi-dumate-ext-'))
   const dshHome = join(dir, 'dsh')
   const piHome = join(dir, 'pi-dumate')
@@ -384,18 +384,18 @@ test('registerDumateExtension wires 15 models, /dumate commands, import-dsh, and
     const mock = makeMockPi()
     const bridge = registerDumateExtension(mock.pi, rt, { config: cfg, configPath })
 
-    // Provider registered with 12 clean real models
+    // Provider registered with 8 reliable real models
     const prov = mock.providers.get('dumate')
     assert.ok(prov)
-    assert.equal(prov.models.length, 12)
-    assert.equal(buildPiModels(rt).length, 12)
+    assert.equal(prov.models.length, 8)
+    assert.equal(buildPiModels(rt).length, 8)
     const flashModel = prov.models.find(m => m.id === 'deepseek-v41-flash')
     assert.equal(flashModel.reasoning, true)
     assert.equal(flashModel.thinkingLevelMap.max, 'max')
 
     // Offline refreshModels does not hit network
     const offlineModels = await prov.refreshModels({ allowNetwork: false, signal: new AbortController().signal })
-    assert.equal(offlineModels.length, 12)
+    assert.equal(offlineModels.length, 8)
 
     // Command & completions registered
     const cmd = mock.commands.get('dumate')
@@ -422,7 +422,7 @@ test('registerDumateExtension wires 15 models, /dumate commands, import-dsh, and
     await bridge.handleCommand('models only qwen3.5-35b-a3b deepseek-v41-flash', ctx)
     assert.equal(mock.providers.get('dumate').models.length, 2)
     await bridge.handleCommand('models reset', ctx)
-    assert.equal(mock.providers.get('dumate').models.length, 12)
+    assert.equal(mock.providers.get('dumate').models.length, 8)
 
     // /dumate fallback off
     await bridge.handleCommand('fallback off', ctx)

@@ -35,9 +35,9 @@ import {
 import { parseGrowthGroups, runGrowthAutoCycle } from '../lib/growth-plan.js'
 import { OpenAiSseParser } from '../lib/sse.js'
 
-test('pruned built-in roster exposes exactly 12 clean real models ordered by output rate', () => {
+test('pruned built-in roster exposes exactly 8 reliable real models ordered by output rate', () => {
   const models = discoverDumateModels({ userDataDir: '/definitely/missing/dumate', showRate: true })
-  assert.equal(models.length, 12)
+  assert.equal(models.length, 8)
   assert.equal(models[0].id, 'qwen3.5-35b-a3b')
   assert.match(models[0].name, /0\.037pt\/k/)
   assert.equal(models[0].supportsImage, true)
@@ -57,6 +57,10 @@ test('pruned built-in roster exposes exactly 12 clean real models ordered by out
   assert.equal(wireSupportsToolImage('deepseek-v41-flash', true), false)
 
   for (const hidden of [
+    'deepseek-v4-pro',
+    'glm-53',
+    'glm-53-flash',
+    'kimi-k3',
     'model-text',
     'model-mm',
     'dm-auto-model/text.L0',
@@ -71,7 +75,7 @@ test('pruned built-in roster exposes exactly 12 clean real models ordered by out
     'ernie-4.5-turbo-vl-32k',
     'qwen3.5-397b-a17b',
   ]) {
-    assert.equal(models.some(m => m.id === hidden), false, `expected surface/redundant alias ${hidden} to be pruned`)
+    assert.equal(models.some(m => m.id === hidden), false, `expected throttled/alias model ${hidden} to be hidden`)
   }
 })
 

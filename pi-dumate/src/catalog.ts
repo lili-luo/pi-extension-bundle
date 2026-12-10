@@ -196,11 +196,12 @@ const VERIFIED_SWITCHABLE_THINKING_MODELS = new Set([
 const REDUNDANT_ALIAS_RE = /^(?:dm-auto-model\/|glm-5$|deepseek-v4-flash-0731$|qwen2\.5-vl-32b-instruct$|ernie-4\.5-turbo-vl-32k$|qwen3\.5-397b-a17b$)/i
 
 /**
- * Models on `/v1/models` that currently return HTTP 400
- * `required headers invalid` on the cloud web gateway. Filtered from the
- * default web catalog unless a custom gateway URL is configured.
+ * Models on `/v1/models` that either return HTTP 400 (`required headers invalid`)
+ * or are aggressively per-hour/daily throttled (instant 429) on the public web
+ * gateway (`deepseek-v4-pro`, `glm-53`, `glm-53-flash`, `kimi-k3`). Filtered
+ * from the default web catalog unless a custom gateway URL is configured.
  */
-const WEB_GATEWAY_BLOCKED_RE = /^(?:BG-|glm-54$|minimax-m4$|ernie-v55-flash-preview$|doubao-seed-2-1-lite$)/i
+const WEB_GATEWAY_BLOCKED_RE = /^(?:BG-|glm-54$|minimax-m4$|ernie-v55-flash-preview$|doubao-seed-2-1-lite$|deepseek-v4-pro$|glm-53$|glm-53-flash$|kimi-k3$)/i
 
 /** Non-chat, internal task, OCR, embedding, reranker, mock, or temp slots. */
 const EXCLUDE_RE = /(?:embedding|reranker|ocr|^llm-mock$|^dumate-image|^tmp\d*-)/i
@@ -242,14 +243,6 @@ const DEFAULT_MODEL_DEFS: ModelSeed[] = [
     thinking: { mode: 'switchable' },
   },
   {
-    id: 'deepseek-v4-pro',
-    contextWindow: 1_000_000,
-    maxTokens: 384_000,
-    supportsImage: false,
-    supportsToolImage: false,
-    thinking: { mode: 'switchable' },
-  },
-  {
     id: 'qwen38-flash',
     contextWindow: 983_000,
     maxTokens: 128_000,
@@ -257,23 +250,6 @@ const DEFAULT_MODEL_DEFS: ModelSeed[] = [
     supportsToolImage: true,
     supportsVideo: true,
     thinking: { mode: 'switchable' },
-  },
-  {
-    id: 'glm-53',
-    contextWindow: 1_000_000,
-    maxTokens: 128_000,
-    supportsImage: false,
-    supportsToolImage: false,
-    thinking: { mode: 'always', levels: ['low', 'medium', 'high'], default_effort: 'medium' },
-  },
-  {
-    id: 'glm-53-flash',
-    contextWindow: 1_000_000,
-    maxTokens: 128_000,
-    supportsImage: true,
-    supportsToolImage: false,
-    supportsVideo: true,
-    thinking: { mode: 'always', levels: ['low', 'medium', 'high'], default_effort: 'medium' },
   },
   {
     id: 'doubao-seed-2-0-pro',
@@ -310,15 +286,6 @@ const DEFAULT_MODEL_DEFS: ModelSeed[] = [
     thinking: { mode: 'switchable' },
   },
   {
-    id: 'kimi-k3',
-    contextWindow: 1_048_576,
-    maxTokens: 1_048_576,
-    supportsImage: true,
-    supportsToolImage: false,
-    supportsVideo: true,
-    thinking: { mode: 'switchable' },
-  },
-  {
     id: 'kimi-k31',
     contextWindow: 1_048_576,
     maxTokens: 128_000,
@@ -329,7 +296,12 @@ const DEFAULT_MODEL_DEFS: ModelSeed[] = [
   },
 ]
 
-const BUILTIN_THINKING = new Map<string, RawThinking>()
+const BUILTIN_THINKING = new Map<string, RawThinking>([
+  ['deepseek-v4-pro', { mode: 'switchable' }],
+  ['glm-53', { mode: 'always', levels: ['low', 'medium', 'high'], default_effort: 'medium' }],
+  ['glm-53-flash', { mode: 'always', levels: ['low', 'medium', 'high'], default_effort: 'medium' }],
+  ['glm-54', { mode: 'always', levels: ['low', 'medium', 'high'], default_effort: 'medium' }],
+])
 for (const seed of DEFAULT_MODEL_DEFS) {
   if (seed.thinking !== undefined) BUILTIN_THINKING.set(seed.id.toLowerCase(), seed.thinking)
 }

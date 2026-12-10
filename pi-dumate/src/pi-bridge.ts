@@ -939,7 +939,7 @@ export function registerDumateExtension(
         'login — 打开浏览器一键登录百度账号',
         'cookie — 粘贴并校验百度 Cookie',
         'checkin — 领取今日签到积分',
-        'models — 查看或管理 12 款精简模型',
+        'models — 查看或管理 8 款稳定主力模型',
         'growth — 搭子充能计划任务与抽奖',
         'fallback — 开关 429 双通道自动切换',
         'import-dsh — 从 ~/.dsh 显式导入搭子会话',
