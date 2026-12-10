@@ -137,9 +137,20 @@ test('thinkingLevelMap and normalizeDumateRequestBody align across all four back
   assert.equal(flashMax.enable_thinking, true)
 
   const qwenToggle = normalizeDumateRequestBody({ model: 'qwen4-max', stream: true, reasoning_effort: 'high' })
-  assert.equal(qwenToggle.reasoning_effort, undefined)
+  assert.equal(qwenToggle.reasoning_effort, 'high')
   assert.deepEqual(qwenToggle.thinking, { type: 'enabled' })
   assert.equal(qwenToggle.enable_thinking, true)
+
+  const qwenToggleOff = normalizeDumateRequestBody({ model: 'qwen4-max', stream: true, reasoning_effort: 'off' })
+  assert.equal(qwenToggleOff.reasoning_effort, 'none')
+  assert.deepEqual(qwenToggleOff.thinking, { type: 'disabled' })
+  assert.equal(qwenToggleOff.enable_thinking, false)
+
+  const qwen35Spec = reasoningSpecFor('qwen3.5-35b-a3b')
+  assert.ok(qwen35Spec)
+  assert.equal(qwen35Spec.wireStyle, 'toggle')
+  assert.equal(discoverDumateModels({ userDataDir: '/missing' }).find(m => m.id === 'qwen3.5-27b')?.supportsToolImage, true)
+  assert.equal(discoverDumateModels({ userDataDir: '/missing' }).find(m => m.id === 'qwen3.5-35b-a3b')?.supportsToolImage, false)
 })
 
 test('config storage, permissions, and explicit importFromDsh stay strictly isolated', () => {

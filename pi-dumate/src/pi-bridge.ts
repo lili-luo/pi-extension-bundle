@@ -233,7 +233,12 @@ export function convertPiContextToChatInput(
     }
   }
 
-  const effort = mapPiReasoningToDumateEffort(options?.reasoning, spec)
+  // Pi omits `options.reasoning` when the user sets thinking to `off`.
+  // Materialize `'off'` for switchable models so DuMate receives explicit
+  // `reasoning_effort: "none"` and does not fall back to thinking ON.
+  const effort = options?.reasoning !== undefined
+    ? mapPiReasoningToDumateEffort(options.reasoning, spec)
+    : (spec !== undefined ? (spec.mode === 'switchable' ? 'off' : spec.defaultEffort) : undefined)
 
   return {
     model: model.id,

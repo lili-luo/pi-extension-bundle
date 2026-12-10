@@ -189,12 +189,16 @@ test('streamSimple handles parallel tool calls, cumulative streaming JSON, hooks
     assert.equal(rt.status().observedBackends[0].realModel, 'deepseek-v4.1-flash-low-latency-1017')
 
     // On a model without supportsToolImage (`deepseek-v41-flash`), tool-result image degrades safely to text
+    // and omitted `options.reasoning` materializes explicit `reasoning_effort: "none"` for switchable models
     const nonToolImgModel = { ...model, id: 'deepseek-v41-flash' }
     const s2 = streamSimple(nonToolImgModel, transcript, {})
     for await (const _ of s2) { /* drain */ }
     const toolMsg2 = capturedBodies[1].messages.find(m => m.role === 'tool')
     assert.equal(typeof toolMsg2.content, 'string')
     assert.match(toolMsg2.content, /Image omitted/)
+    assert.equal(capturedBodies[1].reasoning_effort, 'none')
+    assert.deepEqual(capturedBodies[1].thinking, { type: 'disabled' })
+    assert.equal(capturedBodies[1].enable_thinking, false)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

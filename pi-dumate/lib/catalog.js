@@ -109,6 +109,35 @@ const VERIFIED_VISION_MODELS = new Set([
     'doubao-seed-2-0-pro',
 ]);
 /**
+ * Models live-verified on 2026-12-10 to accept and accurately read `image_url`
+ * blocks inside `role: "tool"` messages even when `/v1/models` only declares
+ * `tool_result: ["text"]`. (`qwen3.5-35b-a3b` is intentionally excluded because
+ * it times out on tool-result images.)
+ */
+const VERIFIED_TOOL_IMAGE_MODELS = new Set([
+    'qwen3.5-27b',
+    'doubao-seed-2-0-pro',
+    'qwen38-flash',
+    'qwen3.8-max',
+    'qwen4-max',
+    'kimi-k31',
+    'dm-auto-model/text.l0',
+    'dm-auto-model/text.l1',
+    'dm-auto-model/text.l2',
+]);
+/**
+ * Models live-verified on 2026-12-10 to support switchable thinking
+ * (`reasoning_effort: "high"` ON vs `"none"` OFF) even though `/v1/models`
+ * reports `thinking: { mode: "never" }`.
+ */
+const VERIFIED_SWITCHABLE_THINKING_MODELS = new Set([
+    'qwen3.5-35b-a3b',
+    'qwen3.5-27b',
+    'doubao-seed-2-0-pro',
+    'qwen3.8-max',
+    'kimi-k3',
+]);
+/**
  * Redundant routing aliases and deprecated legacy model ids that Baidu's
  * gateway silently redirects to existing active models (`deepseek-v4.1-flash`
  * or `qwen3.8-flash`). Filtered out so the picker stays clean (12 direct
@@ -126,8 +155,22 @@ const EXCLUDE_RE = /(?:embedding|reranker|ocr|^llm-mock$|^dumate-image|^tmp\d*-)
 const VALID_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,159}$/;
 const MAX_CONFIG_BYTES = 2 * 1024 * 1024;
 const DEFAULT_MODEL_DEFS = [
-    { id: 'qwen3.5-35b-a3b', contextWindow: 200_000, maxTokens: 32_000, supportsImage: true, supportsToolImage: false },
-    { id: 'qwen3.5-27b', contextWindow: 200_000, maxTokens: 32_000, supportsImage: true, supportsToolImage: false },
+    {
+        id: 'qwen3.5-35b-a3b',
+        contextWindow: 200_000,
+        maxTokens: 32_000,
+        supportsImage: true,
+        supportsToolImage: false,
+        thinking: { mode: 'switchable' },
+    },
+    {
+        id: 'qwen3.5-27b',
+        contextWindow: 200_000,
+        maxTokens: 32_000,
+        supportsImage: true,
+        supportsToolImage: true,
+        thinking: { mode: 'switchable' },
+    },
     {
         id: 'deepseek-v4-pro',
         contextWindow: 1_000_000,
@@ -141,7 +184,7 @@ const DEFAULT_MODEL_DEFS = [
         contextWindow: 983_000,
         maxTokens: 128_000,
         supportsImage: true,
-        supportsToolImage: false,
+        supportsToolImage: true,
         supportsVideo: true,
         thinking: { mode: 'switchable' },
     },
@@ -162,21 +205,29 @@ const DEFAULT_MODEL_DEFS = [
         supportsVideo: true,
         thinking: { mode: 'always', levels: ['low', 'medium', 'high'], default_effort: 'medium' },
     },
-    { id: 'doubao-seed-2-0-pro', contextWindow: 200_000, maxTokens: 32_000, supportsImage: true, supportsToolImage: false },
+    {
+        id: 'doubao-seed-2-0-pro',
+        contextWindow: 200_000,
+        maxTokens: 32_000,
+        supportsImage: true,
+        supportsToolImage: true,
+        thinking: { mode: 'switchable' },
+    },
     {
         id: 'qwen3.8-max',
         contextWindow: 983_000,
         maxTokens: 128_000,
         supportsImage: true,
-        supportsToolImage: false,
+        supportsToolImage: true,
         supportsVideo: true,
+        thinking: { mode: 'switchable' },
     },
     {
         id: 'qwen4-max',
         contextWindow: 983_000,
         maxTokens: 128_000,
         supportsImage: true,
-        supportsToolImage: false,
+        supportsToolImage: true,
         supportsVideo: true,
         thinking: { mode: 'switchable' },
     },
@@ -200,7 +251,7 @@ const DEFAULT_MODEL_DEFS = [
         contextWindow: 1_048_576,
         maxTokens: 128_000,
         supportsImage: true,
-        supportsToolImage: false,
+        supportsToolImage: true,
         supportsVideo: true,
         thinking: { mode: 'switchable', levels: ['low', 'medium', 'high'], default_effort: 'low' },
     },
@@ -209,7 +260,7 @@ const DEFAULT_MODEL_DEFS = [
         contextWindow: 983_000,
         maxTokens: 128_000,
         supportsImage: true,
-        supportsToolImage: false,
+        supportsToolImage: true,
         supportsVideo: true,
         thinking: { mode: 'switchable' },
     },
@@ -220,13 +271,14 @@ const DEFAULT_MODEL_DEFS = [
         supportsImage: true,
         supportsToolImage: false,
         supportsVideo: true,
+        thinking: { mode: 'switchable' },
     },
     {
         id: 'kimi-k31',
         contextWindow: 1_048_576,
         maxTokens: 128_000,
         supportsImage: true,
-        supportsToolImage: false,
+        supportsToolImage: true,
         supportsVideo: true,
         thinking: { mode: 'switchable', levels: ['low', 'medium', 'high'], default_effort: 'low' },
     },
@@ -286,6 +338,14 @@ function parseThinkingSpec(id, raw) {
             efforts: ['off', 'high', 'max'],
             defaultEffort: 'off',
             wireStyle: 'v41',
+        };
+    }
+    if (VERIFIED_SWITCHABLE_THINKING_MODELS.has(lower)) {
+        return {
+            mode: 'switchable',
+            efforts: ['off', 'high'],
+            defaultEffort: 'off',
+            wireStyle: 'toggle',
         };
     }
     return undefined;
@@ -362,7 +422,7 @@ function formatEntry(seed, showRate) {
         contextWindow: seed.contextWindow,
         maxTokens: seed.maxTokens,
         supportsImage: seed.supportsImage || VERIFIED_VISION_MODELS.has(seed.id.toLowerCase()),
-        supportsToolImage: seed.supportsToolImage,
+        supportsToolImage: seed.supportsToolImage || VERIFIED_TOOL_IMAGE_MODELS.has(seed.id.toLowerCase()),
         ...(seed.supportsVideo === true ? { supportsVideo: true } : {}),
         reasoning: spec !== undefined,
         ...(spec !== undefined ? { reasoningSpec: spec } : {}),
@@ -482,7 +542,7 @@ function parseModelRecord(key, record, allowGated) {
     const input = Array.isArray(modalities.input) ? modalities.input : [];
     const toolResult = Array.isArray(modalities.tool_result) ? modalities.tool_result : [];
     const supportsImage = input.includes('image') || record.supportsImage === true || VERIFIED_VISION_MODELS.has(id.toLowerCase());
-    const supportsToolImage = toolResult.includes('image');
+    const supportsToolImage = toolResult.includes('image') || VERIFIED_TOOL_IMAGE_MODELS.has(id.toLowerCase());
     const supportsVideo = input.includes('video');
     const rawName = typeof record.name === 'string' && record.name.trim().length > 0 ? record.name.trim() : undefined;
     const thinking = parseRawThinking(record);
@@ -613,10 +673,16 @@ export function normalizeDumateRequestBody(body, specOverride) {
     const spec = specOverride ?? parseThinkingSpec(model);
     if (spec !== undefined) {
         if (raw === 'none' || raw === 'off') {
-            delete out.reasoning_effort;
             if (spec.mode === 'switchable') {
+                // Baidu DuMate gateway requires explicit `reasoning_effort: "none"`
+                // alongside `thinking: { type: "disabled" }` / `enable_thinking: false`
+                // to suppress reasoning across DeepSeek, Qwen, Kimi, and Doubao routes.
+                out.reasoning_effort = 'none';
                 out.thinking = { type: 'disabled' };
                 out.enable_thinking = false;
+            }
+            else {
+                delete out.reasoning_effort;
             }
         }
         else if (raw.length > 0) {
@@ -647,11 +713,14 @@ export function normalizeDumateRequestBody(body, specOverride) {
                 }
             }
             else {
-                // `toggle`: switchable models without discrete effort tiers (`qwen38-flash`, `qwen4-max`, `text.L2`)
-                delete out.reasoning_effort;
+                // `toggle`: switchable models without discrete effort tiers
                 if (raw === 'low' || raw === 'medium' || raw === 'high' || raw === 'max' || raw === 'on') {
+                    out.reasoning_effort = 'high';
                     out.thinking = { type: 'enabled' };
                     out.enable_thinking = true;
+                }
+                else {
+                    delete out.reasoning_effort;
                 }
             }
         }
