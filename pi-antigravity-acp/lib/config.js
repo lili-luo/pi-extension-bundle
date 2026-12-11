@@ -83,6 +83,9 @@ export const QUOTA_SOURCES = ['cli', 'cloudcode']
 /** One quota query source mode. */
                                                       
 
+/** Default proactive rotation threshold, in percent of remaining quota. */
+export const DEFAULT_QUOTA_SWITCH_THRESHOLD = 5
+
 /** Validated extension configuration. */
                          
                                             
@@ -151,6 +154,8 @@ export const QUOTA_SOURCES = ['cli', 'cloudcode']
                       
                                                                                      
                           
+                                                                                                                         
+                              
  
 
 /**
@@ -306,6 +311,7 @@ export function defaultConfig()         {
     engineMode: 'native',
     promptCloak: true,
     quotaSource: 'cli',
+    quotaSwitchThreshold: DEFAULT_QUOTA_SWITCH_THRESHOLD,
   }
 }
 
@@ -362,6 +368,7 @@ export function validateConfig(raw         )         {
     engineMode: asEngineMode(rec.engineMode) ?? base.engineMode,
     promptCloak: booleanValue(rec.promptCloak, base.promptCloak),
     quotaSource: asQuotaSource(rec.quotaSource) ?? base.quotaSource,
+    quotaSwitchThreshold: intInRange(rec.quotaSwitchThreshold, 0, 50, base.quotaSwitchThreshold),
   }
   if (rec.useSystemAccount !== undefined) out.useSystemAccount = rec.useSystemAccount
   if (rec.systemProfile !== undefined) out.systemProfile = rec.systemProfile
@@ -577,6 +584,7 @@ export function importFromDshConfig(options
   const sources           = []
   const seen = new Set        ()
 
+  const storageAccountsDir = join(dshHome, 'storages', 'antigravity-acp', 'accounts')
   const cacheAccountsDir = join(dshHome, 'cache', 'antigravity-acp', 'accounts')
 
   const consider = (candidate                , sourceLabel        )       => {
@@ -588,10 +596,11 @@ export function importFromDshConfig(options
       if (!skipped.includes(id)) skipped.push(id)
       return
     }
-    const resolvedHome = candidate.home.trim().length > 0
-      ? candidate.home.trim()
-      : join(cacheAccountsDir, id)
-    if (!existsSync(resolvedHome)) return
+    const candidateDirs = candidate.home.trim().length > 0
+      ? [candidate.home.trim()]
+      : [join(storageAccountsDir, id), join(cacheAccountsDir, id)]
+    const resolvedHome = candidateDirs.find(dir => existsSync(dir))
+    if (resolvedHome === undefined) return
     seen.add(id)
     if (!sources.includes(sourceLabel)) sources.push(sourceLabel)
     imported.push({
@@ -623,11 +632,12 @@ export function importFromDshConfig(options
     }
   }
 
-  // 2. Scan `~/.dsh/cache/antigravity-acp/accounts/<id>`.
-  if (existsSync(cacheAccountsDir)) {
+  // 2. Scan `$DSH_HOME/storages/antigravity-acp/accounts` (current) and `$DSH_HOME/cache/antigravity-acp/accounts` (legacy).
+  for (const accountsDir of [storageAccountsDir, cacheAccountsDir]) {
+    if (!existsSync(accountsDir)) continue
     try {
-      for (const entry of readdirSync(cacheAccountsDir)) {
-        const dir = join(cacheAccountsDir, entry)
+      for (const entry of readdirSync(accountsDir)) {
+        const dir = join(accountsDir, entry)
         try {
           if (!statSync(dir).isDirectory()) continue
         } catch {
@@ -645,10 +655,10 @@ export function importFromDshConfig(options
           visibleModels: [],
           priority: 1,
           weight: 1,
-        }, cacheAccountsDir)
+        }, accountsDir)
       }
     } catch {
-      // Ignore unreadable cache directory.
+      // Ignore unreadable accounts directory.
     }
   }
 
@@ -702,6 +712,15 @@ export function asEngineMode(value         )                         {
  */
 export function asQuotaSource(value         )                          {
   return typeof value === 'string' && (QUOTA_SOURCES                     ).includes(value) ? value                : undefined
+}
+
+/**
+ * Narrow an arbitrary value to the proactive quota rotation threshold (`0..50`).
+ * @param value - requested percent.
+ * @returns integer percent in `0..50`, or undefined when out of range.
+ */
+export function asQuotaSwitchThreshold(value         )                     {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 50 ? value : undefined
 }
 
 

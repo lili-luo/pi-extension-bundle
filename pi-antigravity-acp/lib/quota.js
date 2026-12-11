@@ -24,6 +24,9 @@ import {
                     
  
 
+/** Remaining fraction at or below which an active quota window is treated as exhausted (`<= 0.5%`, displays as `0%`). */
+export const QUOTA_EXHAUSTED_FRACTION = 0.005
+
 /**
  * Whether one window is the weekly (7-day) bucket.
  * @param bucket - quota window.
@@ -31,6 +34,94 @@ import {
  */
 export function isWeeklyBucket(bucket                                    )          {
   return /week|7d/i.test(`${bucket.window} ${bucket.id}`)
+}
+
+/**
+ * Whether one window is the short rolling (5-hour) bucket.
+ * @param bucket - quota window.
+ * @returns true when the bucket represents the 5-hour rolling cap.
+ */
+export function isShortBucket(bucket                                             )          {
+  if (bucket.window === '5h') return true
+  return /\b5\s*h\b|five[-_\s]*hour|5\s*小时/i.test(`${bucket.window} ${bucket.id} ${bucket.name}`)
+}
+
+/**
+ * Whether a quota bucket is actively constraining traffic at `now`.
+ * Disabled buckets (e.g. a 5h window paused once the weekly window hits 0%)
+ * and buckets whose `resetTime` has already elapsed are inactive.
+ * @param bucket - quota window.
+ * @param now - current epoch ms.
+ * @returns true when the bucket is active.
+ */
+export function isBucketActive(bucket             , now = Date.now())          {
+  if (bucket.disabled === true) return false
+  if (bucket.resetTime.trim().length > 0) {
+    const resetMs = Date.parse(bucket.resetTime)
+    if (Number.isFinite(resetMs) && resetMs <= now) return false
+  }
+  return true
+}
+
+/** Active bucket whose remaining fraction is at or below a threshold. */
+                                  
+                     
+                          
+                             
+ 
+
+/**
+ * Return the active bucket (weekly, 5-hour, or other rolling window) that
+ * blocks traffic for `group` at `now` because its remaining fraction is at or
+ * below `threshold`. When multiple buckets are blocked, picks the one that
+ * stays blocked the longest (preferring weekly on ties).
+ */
+export function blockingExhaustedBucket(
+  group                        ,
+  now = Date.now(),
+  threshold = QUOTA_EXHAUSTED_FRACTION,
+)                              {
+  if (group === undefined) return undefined
+  let best                             
+  for (const bucket of group.buckets) {
+    if (!isBucketActive(bucket, now)) continue
+    if (bucket.remainingFraction > threshold) continue
+    const parsedReset = bucket.resetTime.trim().length > 0 ? Date.parse(bucket.resetTime) : Number.NaN
+    const candidate                  = {
+      bucket,
+      kind: isWeeklyBucket(bucket) ? 'weekly' : 'short',
+      resetMs: Number.isFinite(parsedReset) ? parsedReset : undefined,
+    }
+    if (best === undefined) {
+      best = candidate
+      continue
+    }
+    if (candidate.resetMs !== undefined && best.resetMs !== undefined) {
+      if (candidate.resetMs > best.resetMs || (candidate.resetMs === best.resetMs && candidate.kind === 'weekly' && best.kind !== 'weekly')) {
+        best = candidate
+      }
+    } else if (candidate.kind === 'weekly' && best.kind !== 'weekly') {
+      best = candidate
+    } else if (candidate.kind === best.kind && candidate.resetMs !== undefined && best.resetMs === undefined) {
+      best = candidate
+    }
+  }
+  return best
+}
+
+/**
+ * Effective remaining fraction of one quota group at `now`: the tightest
+ * (minimum) remaining fraction across all active windows (weekly, 5h, etc.).
+ */
+export function effectiveRemainingFraction(group                        , now = Date.now())                     {
+  if (group === undefined) return undefined
+  let min                    
+  for (const bucket of group.buckets) {
+    if (!isBucketActive(bucket, now)) continue
+    const fraction = Math.max(0, Math.min(1, bucket.remainingFraction))
+    if (min === undefined || fraction < min) min = fraction
+  }
+  return min
 }
 
 /** One model group sharing its windows. */
@@ -140,7 +231,7 @@ export function quotaFamilyFor(model        )              {
   return 'gemini'
 }
 
-function groupKindOf(group            )              {
+export function groupKindOf(group            )              {
   return group.kind ?? (/argon/i.test(group.name) ? 'argon' : (/claude|gpt|3p/i.test(group.name) ? 'claude' : 'gemini'))
 }
 
@@ -229,6 +320,17 @@ export class QuotaReader {
    */
   peekFor(accountId        )                            {
     return this.cached.get(accountId)?.snapshot
+  }
+
+  /**
+   * Age in milliseconds of one account's cached snapshot, or undefined when absent.
+   * @param accountId - account key.
+   * @param now - current epoch ms.
+   * @returns age in ms, or undefined.
+   */
+  ageMsFor(accountId        , now = Date.now())                     {
+    const hit = this.cached.get(accountId)
+    return hit === undefined ? undefined : Math.max(0, now - hit.at)
   }
 
   /**

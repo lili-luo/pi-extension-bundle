@@ -54,6 +54,7 @@ import {
   asEffort,
   asEngineMode,
   asQuotaSource,
+  asQuotaSwitchThreshold,
   DEGRADE_ACTIONS,
   EFFORTS,
   ENGINE_MODES,
@@ -69,7 +70,14 @@ import {
                                                                                                
 import { CONFIG_VERSION } from './migrate.js'
 import { resolveAgyBinary } from './preflight.js'
-                                               
+import {
+  isBucketActive,
+  isShortBucket,
+  isWeeklyBucket,
+  QUOTA_EXHAUSTED_FRACTION,
+  resolveModelQuota,
+                     
+} from './quota.js'
 import { AntigravityRuntime,                    } from './runtime.js'
 import { digest } from './util.js'
 
@@ -339,8 +347,9 @@ export async function sleepWithAbort(ms        , signal              )          
  * or `-1` when the upstream retry-after exceeds the retry window.
  */
 export function computeRetryDelayMs(error         , attempt        , random               = Math.random)         {
-  const retryAfter = (error                                             )?.providerRetryAfterMs
-  const code = (error                             )?.code
+  const errObj = error                                                                                                           
+  const retryAfter = errObj?.providerRetryAfterMs ?? errObj?.failure?.providerRetryAfterMs
+  const code = errObj?.code
   if (typeof retryAfter === 'number' && Number.isFinite(retryAfter) && retryAfter > 0) {
     if (retryAfter > MAX_BACKOFF_MS) return -1
     const jitter = retryAfter * JITTER_RATIO * (random() * 2 - 1)
@@ -740,19 +749,51 @@ export function parseCloakToggle(raw        )                      {
   return undefined
 }
 
+/** Parse `/agy quota-rotate` percentage (`0..50`, `5%`, or `off`/`exhausted` -> `0`). */
+export function parseQuotaSwitchThreshold(raw        )                     {
+  const lower = raw.trim().toLowerCase()
+  if (lower === 'off' || lower === 'exhausted' || lower === 'exhausted-only' || lower === 'none') return 0
+  const stripped = lower.endsWith('%') ? lower.slice(0, -1).trim() : lower
+  if (!/^\d+$/.test(stripped)) return undefined
+  return asQuotaSwitchThreshold(Number(stripped))
+}
+
 function formatFooterStatus(runtime                    , modelId         )         {
   const mode = runtime.engineMode()
   const effort = runtime.defaultEffort()
   const accounts = runtime.accounts().filter(a => a.enabled)
   const acctText = accounts.length > 1 ? ` · ${accounts.length} accts` : ''
-  const modelText = modelId ? '' : ''
-  return `agy: ${mode} · ${effort}${acctText}${modelText}`
+  let quotaText = ''
+  if (modelId !== undefined && modelId.length > 0) {
+    const activeId = runtime.status().lastAccount ?? accounts[0]?.id
+    const cached = activeId !== undefined ? runtime.quota.peekFor(activeId) : undefined
+    if (cached?.status === 'ok' && cached.groups.length > 0) {
+      const focus = resolveModelQuota(cached, modelId)
+      if (focus.entitled && focus.group !== undefined) {
+        const now = Date.now()
+        const primary = focus.group.buckets.find(isWeeklyBucket) ?? focus.group.buckets[0]
+        const short = focus.group.buckets.find(b => isShortBucket(b) && isBucketActive(b, now))
+        const pillBucket = short !== undefined && (
+          short.remainingFraction <= QUOTA_EXHAUSTED_FRACTION
+          || (short.remainingFraction < 0.15 && (primary === undefined || short.remainingFraction < primary.remainingFraction))
+        )
+          ? short
+          : primary
+        if (pillBucket !== undefined) {
+          const prefix = isWeeklyBucket(pillBucket) ? 'wk' : (isShortBucket(pillBucket) ? '5h' : (pillBucket.window || 'q'))
+          quotaText = ` · ${prefix} ${Math.round(Math.max(0, Math.min(1, pillBucket.remainingFraction)) * 100)}%`
+        }
+      }
+    }
+  }
+  return `agy: ${mode} · ${effort}${acctText}${quotaText}`
 }
 
 function formatStatusReport(status               )         {
+  const rotateLabel = status.quotaSwitchThreshold > 0 ? `≤${status.quotaSwitchThreshold}%` : 'exhausted-only'
   const lines = [
     `Provider: ${status.displayName} (state: ${status.state})`,
-    `Mode: ${status.engineMode} | Cloak: ${status.promptCloak ? 'on' : 'off'} | Quota: ${status.quotaSource} | Default effort: ${status.defaultEffort} | Context: ${status.contextWindow.toLocaleString()} (${status.configuredContextWindow === 0 ? 'auto' : 'fixed'}) | Degrade: ${status.degradeAction}`,
+    `Mode: ${status.engineMode} | Cloak: ${status.promptCloak ? 'on' : 'off'} | Quota: ${status.quotaSource} | Default effort: ${status.defaultEffort} | Context: ${status.contextWindow.toLocaleString()} (${status.configuredContextWindow === 0 ? 'auto' : 'fixed'}) | Degrade: ${status.degradeAction} | Rotate: ${rotateLabel}`,
     `CLI: ${status.binary ?? 'not yet resolved'}${status.version ? ` (${status.version})` : ''}`,
     `Unlock: ${status.unlock ? `${status.unlock.status} (${status.unlock.detail})` : 'pending first run'}`,
     `Models (${status.models.length}): ${status.models.map(m => m.id).join(', ')}`,
@@ -797,9 +838,14 @@ function formatQuotaReport(snapshot               )         {
     lines.push(`- ${group.name}${group.description ? ` (${group.description})` : ''}:`)
     for (const bucket of group.buckets) {
       const pct = Math.round(bucket.remainingFraction * 100)
-      const disabled = bucket.disabled ? ' [disabled]' : ''
+      const active = isBucketActive(bucket)
+      const tag = bucket.disabled
+        ? ' [disabled]'
+        : (active && bucket.remainingFraction <= QUOTA_EXHAUSTED_FRACTION
+          ? ' [EXHAUSTED]'
+          : (active && bucket.remainingFraction < 0.15 ? ' [LOW]' : ''))
       const reset = bucket.resetTime ? ` resets ${bucket.resetTime}` : ''
-      lines.push(`  • ${bucket.name || bucket.id} (${bucket.window}): ${pct}%${disabled}${reset}`)
+      lines.push(`  • ${bucket.name || bucket.id} (${bucket.window}): ${pct}%${tag}${reset}`)
     }
   }
   if (snapshot.groups.length === 0) lines.push('  (no quota buckets reported)')
@@ -890,7 +936,7 @@ export function registerAntigravityExtension(
   }
 
   const applySettingPatch = (
-    patch                                                                                                                           ,
+    patch                                                                                                                                                    ,
     ctx                  ,
   )       => {
     configState.config = {
@@ -1178,6 +1224,7 @@ export function registerAntigravityExtension(
         'status — Show runtime, binary, models, and accounts',
         'quota — Inspect plan quota & entitlements',
         'quota-source — Switch quota source (cli / cloudcode)',
+        'quota-rotate — Set proactive quota rotation threshold (5% / 10% / 20% / off)',
         'mode — Switch engine mode (native / bridge)',
         'cloak — Toggle bridge prompt cloaking (on / off)',
         'effort — Set default reasoning effort (low / medium / high / xhigh / max)',
@@ -1311,6 +1358,38 @@ export function registerAntigravityExtension(
       return
     }
 
+    if (cmd === 'quota-rotate' || cmd === 'rotate') {
+      let target = rest[0] !== undefined ? parseQuotaSwitchThreshold(rest[0]) : undefined
+      if (rest[0] !== undefined && target === undefined) {
+        ctx.ui.notify('Invalid quota rotation threshold. Expected: 0..50 (or off | 5% | 10% | 20%)', 'error')
+        return
+      }
+      if (target === undefined && ctx.hasUI) {
+        const currentLabel = runtime.quotaSwitchThreshold() > 0 ? `≤ ${runtime.quotaSwitchThreshold()}%` : 'exhausted only'
+        const picked = await ctx.ui.select(`Quota rotation threshold (current: ${currentLabel})`, [
+          '5 — ≤ 5% auto-switch (default)',
+          '10 — ≤ 10% auto-switch',
+          '20 — ≤ 20% auto-switch',
+          '0 — Exhausted only (0% / quota error)',
+        ])
+        if (!picked) return
+        target = parseQuotaSwitchThreshold(picked.split(' ')[0] )
+      }
+      if (target === undefined) {
+        const pct = runtime.quotaSwitchThreshold()
+        ctx.ui.notify(`Current quotaSwitchThreshold: ${pct > 0 ? `≤ ${pct}% auto-switch` : '0 (exhausted only)'}`, 'info')
+        return
+      }
+      applySettingPatch({ quotaSwitchThreshold: target }, ctx)
+      ctx.ui.notify(
+        target > 0
+          ? `Antigravity quota rotation set to ≤ ${target}% (proactive switch on weekly or 5h window).`
+          : 'Antigravity quota rotation set to exhausted only (switch on 0% or upstream quota error).',
+        'info',
+      )
+      return
+    }
+
     if (cmd === 'effort') {
       let target = rest[0] ? asEffort(rest[0].toLowerCase()) : undefined
       if (rest[0] && target === undefined) {
@@ -1396,11 +1475,11 @@ export function registerAntigravityExtension(
       return
     }
 
-    ctx.ui.notify('Unknown /agy subcommand. Available: status, quota, quota-source, accounts, mode, cloak, effort, context, degrade, refresh, patch', 'warning')
+    ctx.ui.notify('Unknown /agy subcommand. Available: status, quota, quota-source, quota-rotate, accounts, mode, cloak, effort, context, degrade, refresh, patch', 'warning')
   }
 
   pi.registerCommand('agy', {
-    description: 'Manage Antigravity ACP provider (status, quota, quota-source, accounts, mode, cloak, effort, context, degrade, refresh, patch)',
+    description: 'Manage Antigravity ACP provider (status, quota, quota-source, quota-rotate, accounts, mode, cloak, effort, context, degrade, refresh, patch)',
     getArgumentCompletions: (prefix) => {
       const trimmed = prefix.trimStart()
       const parts = trimmed.split(/\s+/)
@@ -1408,6 +1487,7 @@ export function registerAntigravityExtension(
         { value: 'status', label: 'status — Provider and accounts status' },
         { value: 'quota', label: 'quota — Plan quota & entitlements' },
         { value: 'quota-source', label: 'quota-source — Switch cli | cloudcode' },
+        { value: 'quota-rotate', label: 'quota-rotate — Proactive rotation threshold (5 | 10 | 20 | off)' },
         { value: 'accounts', label: 'accounts — Manage account pool' },
         { value: 'mode', label: 'mode — Switch native | bridge' },
         { value: 'cloak', label: 'cloak — Toggle bridge prompt cloaking (on | off)' },
@@ -1430,6 +1510,9 @@ export function registerAntigravityExtension(
       }
       if (sub === 'quota-source') {
         return [...QUOTA_SOURCES].filter(v => v.startsWith(arg)).map(v => ({ value: `quota-source ${v}`, label: v }))
+      }
+      if (sub === 'quota-rotate' || sub === 'rotate') {
+        return ['5', '10', '20', '0', 'off'].filter(v => v.startsWith(arg)).map(v => ({ value: `${sub} ${v}`, label: v }))
       }
       if (sub === 'effort') {
         return [...EFFORTS].filter(v => v.startsWith(arg)).map(v => ({ value: `effort ${v}`, label: v }))

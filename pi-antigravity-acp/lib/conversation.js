@@ -20,9 +20,9 @@ export { CALL_TOOL_NAME }
 /** TokenUsage carrying optional provider-measured output streaming duration in milliseconds. */
                                                                 
 
-const AGENT_RETRY_NOTICE = /^\s*⚠\s*(?:Error:\s*)?API error \(attempt \d+\)/i
-const AGENT_RETRY_PREFIX = /^\s*⚠\s*(?:e(?:r(?:r(?:o(?:r:?)?)?)?)?\s*)?(?:a(?:p(?:i(?:\s+e(?:r(?:r(?:o(?:r(?:\s*\((?:a(?:t(?:t(?:e(?:m(?:p(?:t(?:\s*\d*)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?$/i
-const WARNING_PREFIX = /^\s*⚠(?:\s*e(?:r(?:r(?:o(?:r:?)?)?)?)?)?\s*$/i
+const AGENT_RETRY_NOTICE = /^\s*⚠\ufe0f?\s*(?:Error:\s*)?API error \(attempt \d+\)/i
+const AGENT_RETRY_PREFIX = /^\s*⚠\ufe0f?\s*(?:e(?:r(?:r(?:o(?:r:?)?)?)?)?\s*)?(?:a(?:p(?:i(?:\s+e(?:r(?:r(?:o(?:r(?:\s*\((?:a(?:t(?:t(?:e(?:m(?:p(?:t(?:\s*\d*)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?$/i
+const WARNING_PREFIX = /^\s*⚠\ufe0f?(?:\s*e(?:r(?:r(?:o(?:r:?)?)?)?)?)?\s*$/i
 const OUTPUT_LIMIT_HEAD = 'your previous response was cut off because it exceeded the output token limit'
 const OUTPUT_LIMIT_TAIL = 'please continue from where you left off, keeping your response shorter'
 const NETWORK_ISSUE_MESSAGE = 'There was a network issue connecting to the server, please try again.'
@@ -31,16 +31,82 @@ const HIGH_TRAFFIC_MESSAGE = 'Our servers are experiencing high traffic right no
 const HIGH_TRAFFIC_HEAD = 'our servers are experiencing high traffic right now, please try again in a minute'
 /** Terminal 429 overload notice agy 1.5.22+ streams as message text after exhausting its internal retries. */
 const RESOURCE_EXHAUSTED_PREFIX = 'RESOURCE_EXHAUSTED'
+/** Quota notices agy streams behind a warning mark. */
+const QUOTA_NOTICE_PHRASES = [
+  'individual quota reached',
+  'quota exceeded',
+  'quota limit',
+  'quota reached',
+  'model quota',
+  'weekly limit',
+  'five hour limit',
+  'five-hour limit',
+  '5-hour limit',
+  '5 hour limit',
+  'usage limit',
+  'you have reached your',
+  'you have exceeded your',
+  "you've reached your",
+  "you've exceeded your",
+  'insufficient quota',
+  'insufficient credits',
+]         
+/** Personal or window exhaustion inside an otherwise generic 429 notice. */
+const QUOTA_WINDOW_SEMANTIC = /individual quota|quota (?:reached|limit|exceeded)|weekly limit|(?:five|5)[- ]?hour limit|upgrade your subscription|exceeded your|resets?\s+(?:in|after|at|on)\b/i
+/** Unmarked prose that is exactly agy's individual-quota sentence, optionally followed by a reset clause. */
+const UNMARKED_QUOTA_HEAD = 'individual quota reached. please upgrade your subscription to increase your limits.'
 
 /** Classification of a buffered `agent_message_chunk` sequence against agy's status notices. */
                                 
                     
                     
                     
-                                                                        
+                                                                                  
 
 function noticeText(raw        )         {
-  return raw.replace(/⚠/g, ' ').replace(/\bError:/gi, ' ').replace(/\s+/g, ' ').trim().toLowerCase()
+  return raw.replace(/⚠\ufe0f?/g, ' ').replace(/\bError:/gi, ' ').replace(/\s+/g, ' ').trim().toLowerCase()
+}
+
+function matchQuotaPhrase(body        )                            {
+  const text = body.trim().toLowerCase().replace(/\u2019/g, "'")
+  if (text.length === 0) return 'none'
+  let prefix = false
+  for (const phrase of QUOTA_NOTICE_PHRASES) {
+    if (text.startsWith(phrase)) return 'hit'
+    if (phrase.startsWith(text)) prefix = true
+  }
+  return prefix ? 'prefix' : 'none'
+}
+
+function warningLineEnded(raw        )          {
+  const at = raw.indexOf('⚠')
+  return at >= 0 && raw.slice(at + 1).includes('\n')
+}
+
+function classifyMarkedQuota(raw        , exhaustedBody        , final         )                                 {
+  if (!raw.includes('⚠')) return undefined
+  const line = exhaustedBody.split('\n')[0] ?? exhaustedBody
+  const phrase = matchQuotaPhrase(line)
+  if (phrase === 'none') return undefined
+  const lineEnded = warningLineEnded(raw)
+  if (phrase === 'prefix') return !final && !lineEnded ? { kind: 'hold' } : undefined
+  if (!final && !lineEnded) return { kind: 'hold' }
+  return { kind: 'error', code: 'QUOTA', message: line.trim() }
+}
+
+function classifyUnmarkedQuota(raw        , text        , final         )                                 {
+  if (raw.includes('⚠') || text.length === 0) return undefined
+  if (text.startsWith(UNMARKED_QUOTA_HEAD)) {
+    const tail = text.slice(UNMARKED_QUOTA_HEAD.length).trimStart()
+    const exact = tail.length === 0 || /^resets\b/.test(tail)
+    if (exact) {
+      return final ? { kind: 'error', code: 'QUOTA', message: raw.trim() } : { kind: 'hold' }
+    }
+    if (!final && 'resets'.startsWith(tail.trim())) return { kind: 'hold' }
+    return undefined
+  }
+  if (!final && UNMARKED_QUOTA_HEAD.startsWith(text)) return { kind: 'hold' }
+  return undefined
 }
 
 function matchTerminalNotice(
@@ -83,29 +149,36 @@ export function classifyOutputLimitNotice(raw        )                          
 
 /** Classify buffered `agent_message_chunk` text against agy's non-model notices. */
 export function classifyAgentNotice(raw        , final = false)                     {
-  const outputLimit = classifyOutputLimitNotice(raw)
+  const normalized = raw.replace(/⚠\ufe0f/g, '⚠')
+  const outputLimit = classifyOutputLimitNotice(normalized)
   if (outputLimit === 'drop') return { kind: 'drop' }
   if (outputLimit === 'hold') return final ? { kind: 'emit' } : { kind: 'hold' }
-  if (AGENT_RETRY_NOTICE.test(raw)) return { kind: 'drop' }
-  const exhaustedBody = raw.trim().replace(/^⚠\s*(?:Error:\s*)?/i, '')
-  if (raw.includes('⚠') && /^RESOURCE_EXHAUSTED\b/i.test(exhaustedBody)) {
+  if (AGENT_RETRY_NOTICE.test(normalized)) return { kind: 'drop' }
+  const exhaustedBody = normalized.trim().replace(/^⚠\ufe0f?\s*(?:Error:\s*)?/i, '')
+  if (normalized.includes('⚠') && /^RESOURCE_EXHAUSTED\b/i.test(exhaustedBody)) {
     // agy's terminal notice after its own retry loop; hold until the line ends.
-    const lineEnded = /\n/.test(raw.slice(raw.search(/RESOURCE_EXHAUSTED/i)))
+    const lineEnded = /\n/.test(normalized.slice(normalized.search(/RESOURCE_EXHAUSTED/i)))
     if (!final && !lineEnded) return { kind: 'hold' }
-    return { kind: 'error', code: 'RATE_LIMIT', message: (exhaustedBody.split('\n')[0] ?? exhaustedBody).trim() }
+    const message = (exhaustedBody.split('\n')[0] ?? exhaustedBody).trim()
+    const code = QUOTA_WINDOW_SEMANTIC.test(exhaustedBody) ? 'QUOTA' : 'RATE_LIMIT'
+    return { kind: 'error', code, message }
   }
-  if (!final && raw.includes('⚠') && exhaustedBody.length > 0 && RESOURCE_EXHAUSTED_PREFIX.startsWith(exhaustedBody.toUpperCase())) {
+  if (!final && normalized.includes('⚠') && exhaustedBody.length > 0 && RESOURCE_EXHAUSTED_PREFIX.startsWith(exhaustedBody.toUpperCase())) {
     return { kind: 'hold' }
   }
-  if (!final && (WARNING_PREFIX.test(raw) || AGENT_RETRY_PREFIX.test(raw.trim()))) {
+  const markedQuota = classifyMarkedQuota(normalized, exhaustedBody, final)
+  if (markedQuota !== undefined) return markedQuota
+  if (!final && (WARNING_PREFIX.test(normalized) || AGENT_RETRY_PREFIX.test(normalized.trim()))) {
     return { kind: 'hold' }
   }
-  const text = noticeText(raw)
+  const text = noticeText(normalized)
   if (text.length === 0) return { kind: 'emit' }
-  const network = matchTerminalNotice(raw, text, NETWORK_ISSUE_HEAD, 'TRANSPORT', NETWORK_ISSUE_MESSAGE, final)
+  const network = matchTerminalNotice(normalized, text, NETWORK_ISSUE_HEAD, 'TRANSPORT', NETWORK_ISSUE_MESSAGE, final)
   if (network !== undefined) return network
-  const traffic = matchTerminalNotice(raw, text, HIGH_TRAFFIC_HEAD, 'RATE_LIMIT', HIGH_TRAFFIC_MESSAGE, final)
+  const traffic = matchTerminalNotice(normalized, text, HIGH_TRAFFIC_HEAD, 'RATE_LIMIT', HIGH_TRAFFIC_MESSAGE, final)
   if (traffic !== undefined) return traffic
+  const unmarkedQuota = classifyUnmarkedQuota(normalized, text, final)
+  if (unmarkedQuota !== undefined) return unmarkedQuota
   return { kind: 'emit' }
 }
 

@@ -701,6 +701,7 @@ export class AccountPool {
     now = Date.now(),
     accept?: (layout: AccountLayout) => boolean,
     activeLoad?: (id: string) => number,
+    quotaRemaining?: (id: string) => number | undefined,
   ): AccountLayout | undefined {
     const usable = this.list().filter(layout =>
       layout.enabled
@@ -718,8 +719,14 @@ export class AccountPool {
 
     const activeScore = (layout: AccountLayout): number =>
       activeLoad === undefined ? 0 : activeLoad(layout.id) / layout.weight
-    const pickScore = (layout: AccountLayout): number =>
-      (this.entries.get(layout.id)?.picks ?? 0) / layout.weight
+    const pickScore = (layout: AccountLayout): number => {
+      const picks = this.entries.get(layout.id)?.picks ?? 0
+      if (quotaRemaining === undefined) return picks / layout.weight
+      const remaining = quotaRemaining(layout.id)
+      const scale = remaining !== undefined && Number.isFinite(remaining) ? Math.max(0.1, Math.min(1, remaining)) : 1
+      const effectiveWeight = layout.weight * scale
+      return picks / effectiveWeight
+    }
 
     return tier.reduce((best, candidate) => {
       const candActive = activeScore(candidate)
@@ -731,6 +738,16 @@ export class AccountPool {
       const bestPick = pickScore(best)
       if (Math.abs(candPick - bestPick) > 1e-9) {
         return candPick < bestPick ? candidate : best
+      }
+      if (quotaRemaining !== undefined) {
+        const candQuota = quotaRemaining(candidate.id)
+        const bestQuota = quotaRemaining(best.id)
+        if (
+          candQuota !== undefined && bestQuota !== undefined
+          && Math.abs(candQuota - bestQuota) > 1e-6
+        ) {
+          return candQuota > bestQuota ? candidate : best
+        }
       }
       return this.lastUsed(candidate.id) < this.lastUsed(best.id) ? candidate : best
     })

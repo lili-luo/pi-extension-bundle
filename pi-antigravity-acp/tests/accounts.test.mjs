@@ -382,3 +382,28 @@ test('the scheduler no longer filters accounts by model family', () => {
   assert.equal(pool.choose('claude')?.id, 'b')
   assert.equal(pool.choose('gemini')?.id, 'a')
 })
+
+test('AccountPool.choose favors higher remaining quota on equal load and weights round-robin by remaining fraction', () => {
+  const pool = new AccountPool(buildLayouts({
+    home: mkdtempSync(join(tmpdir(), 'pi-agy-quota-weight-')),
+    accounts: [
+      { id: 'a', displayName: 'A', home: '', enabled: true, env: {}, contextWindow: 0, priority: 1, weight: 1 },
+      { id: 'b', displayName: 'B', home: '', enabled: true, env: {}, contextWindow: 0, priority: 1, weight: 1 },
+    ],
+  }))
+  const quota = { a: 0.2, b: 0.8 }
+  const now = Date.now()
+  const first = pool.choose('gemini', undefined, now, undefined, undefined, id => quota[id])
+  assert.equal(first?.id, 'b')
+  pool.touch('b', now)
+
+  const counts = { a: 0, b: 1 }
+  for (let i = 1; i < 10; i++) {
+    const picked = pool.choose('gemini', undefined, now + i, undefined, undefined, id => quota[id])
+    assert.ok(picked)
+    counts[picked.id] += 1
+    pool.touch(picked.id, now + i)
+  }
+  assert.equal(counts.b, 8)
+  assert.equal(counts.a, 2)
+})

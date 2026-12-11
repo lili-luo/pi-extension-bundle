@@ -59,6 +59,7 @@ Running `/agy` with no arguments opens an interactive selection menu in the Pi T
 | `/agy status` | Show runtime state, mode, cloak, quota source, binary/unlock status, models, session route health, and account pool |
 | `/agy quota [--force] [account]` | Inspect `agy /usage` (`cli` default) or Cloud Code quota buckets, reset times, and Google verification links |
 | `/agy quota-source [cli \| cloudcode]` | Switch quota query source live (`cli` runs `agy -p /usage` only; `cloudcode` reads OAuth credentials against Cloud Code PA) |
+| `/agy quota-rotate [0..50 \| off]` | Set proactive quota rotation threshold (`5` default; switches to another healthy account whenever active weekly or 5-hour window drops to/below threshold; `0`/`off` switches only on exhaustion) |
 | `/agy mode [native \| bridge]` | Switch ACP engine mode live (`native` default) |
 | `/agy cloak [on \| off]` | Toggle bridge prompt cloaking (`on` default; applies in `bridge` mode only) |
 | `/agy effort [low \| medium \| high \| xhigh \| max]` | Set default reasoning effort |
@@ -92,6 +93,7 @@ Example `~/.pi/agent/antigravity-acp.json`:
   "engineMode": "native",
   "promptCloak": true,
   "quotaSource": "cli",
+  "quotaSwitchThreshold": 5,
   "defaultEffort": "high",
   "degradeAction": "truncation",
   "idleSessionTtlMs": 480000,
@@ -118,7 +120,9 @@ Example `~/.pi/agent/antigravity-acp.json`:
 
 ## Anti-Degrade In-Stream Reroll & Lifecycle
 
-For Gemini 4 flagship (`hydrogen`, `neon`, `carbon`, `argon`) turns running at `high`, `xhigh`, or `max` effort, the runtime reads real-time `gen_metadata` SQLite telemetry emitted by `agy` (and attaches provider `decodeMs` onto step usage). A step is flagged degraded on standalone `128K` `context_truncated` or `>= 2` distinct signals (comparing wall-clock tok/s against `fastDecodeWallTps` per family). When upstream matches the active `degradeAction` policy (`truncation` by default, or `strict`), the runtime suppresses leaked fallback text/tool calls and `createPiStreamSimple` performs an automatic in-stream retry (up to 4 retries with jittered 2s–15s backoff, abort-aware, only before visible output is emitted to Pi). On `agy 1.5.22+`, terminal `⚠ RESOURCE_EXHAUSTED` notices map to `RATE_LIMIT` failover, refused MCP calls ending in zero output surface `PERMISSION_DENIED`, and extension boot reaps orphan `PPID=1` isolated ACP processes while `session_shutdown` awaits clean child exit.
+For Gemini 4 flagship (`hydrogen`, `neon`, `carbon`, `argon`) turns running at `high`, `xhigh`, or `max` effort, the runtime reads real-time `gen_metadata` SQLite telemetry emitted by `agy` (and attaches provider `decodeMs` onto step usage). A step is flagged degraded on standalone `128K` `context_truncated` or `>= 2` distinct signals (comparing wall-clock tok/s against `fastDecodeWallTps` per family). When upstream matches the active `degradeAction` policy (`truncation` by default, or `strict`), the runtime suppresses leaked fallback text/tool calls and `createPiStreamSimple` performs an automatic in-stream retry (up to 4 retries with jittered 2s–15s backoff, abort-aware, only before visible output is emitted to Pi).
+
+For multi-account pools, the scheduler tracks both weekly and 5-hour active quota windows, proactively rotates off low-quota accounts below `quotaSwitchThreshold` (default `5%`) while falling back when every account is below reserve, weights same-tier round-robin by remaining quota, and polls signed-in accounts in the background with adaptive intervals (30s when `<= 15%`, immediate recheck once an exhausted window resets). Streamed `⚠ Individual quota reached… Resets in …` notices are intercepted across chunks without leaking into the transcript, parked for the exact stated reset duration, and failed over automatically — including post-reasoning fast retryable failover (`providerRetryAfterMs: 100`) handled transparently inside `createPiStreamSimple`. Terminal `⚠ RESOURCE_EXHAUSTED` notices map to `RATE_LIMIT` / `QUOTA` failover, refused MCP calls ending in zero output surface `PERMISSION_DENIED`, and extension boot reaps orphan `PPID=1` isolated ACP processes while `session_shutdown` awaits clean child exit.
 
 ## Development
 

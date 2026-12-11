@@ -22,6 +22,7 @@ import {
   parseCloakToggle,
   parseContextTokens,
   parseDegradeLevel,
+  parseQuotaSwitchThreshold,
   registerAntigravityExtension,
   resolveInlineImage,
   RETRYABLE_STREAM_CODES,
@@ -165,6 +166,16 @@ test('Pi reasoning level mapping, model projection, and parser utilities match P
   assert.equal(parseContextTokens('1048576'), 1_048_576)
   assert.equal(parseContextTokens('-5'), undefined)
   assert.equal(parseContextTokens('2000000'), undefined)
+
+  assert.equal(parseQuotaSwitchThreshold('5'), 5)
+  assert.equal(parseQuotaSwitchThreshold('10%'), 10)
+  assert.equal(parseQuotaSwitchThreshold('0'), 0)
+  assert.equal(parseQuotaSwitchThreshold('off'), 0)
+  assert.equal(parseQuotaSwitchThreshold('exhausted'), 0)
+  assert.equal(parseQuotaSwitchThreshold('50'), 50)
+  assert.equal(parseQuotaSwitchThreshold('51'), undefined)
+  assert.equal(parseQuotaSwitchThreshold('-1'), undefined)
+  assert.equal(parseQuotaSwitchThreshold('abc'), undefined)
 
   const { runtime } = makeRuntime({ config: { modelDisplayNames: { 'gemini-4-hydrogen': 'Hydrogen Custom' } } })
   const models = buildPiModels(runtime)
@@ -517,6 +528,7 @@ test('registerAntigravityExtension wires provider, /agy commands & TUI menus, fo
   assert.ok(agyCmd.getArgumentCompletions('mode ').some(c => c.value === 'mode native'))
   assert.ok(agyCmd.getArgumentCompletions('cloak ').some(c => c.value === 'cloak off'))
   assert.ok(agyCmd.getArgumentCompletions('quota-source ').some(c => c.value === 'quota-source cloudcode'))
+  assert.ok(agyCmd.getArgumentCompletions('quota-rotate ').some(c => c.value === 'quota-rotate 10'))
   assert.ok(agyCmd.getArgumentCompletions('effort x').some(c => c.value === 'effort xhigh'))
   assert.ok(agyCmd.getArgumentCompletions('effort m').some(c => c.value === 'effort max'))
   assert.ok(agyCmd.getArgumentCompletions('accounts i').some(c => c.value === 'accounts import-dsh'))
@@ -558,11 +570,12 @@ test('registerAntigravityExtension wires provider, /agy commands & TUI menus, fo
   await handleCommand('mode bridge', makeCtx())
   await handleCommand('cloak off', makeCtx())
   await handleCommand('quota-source cloudcode', makeCtx())
+  await handleCommand('quota-rotate 10%', makeCtx())
   await handleCommand('effort xhigh', makeCtx())
   await handleCommand('context 512k', makeCtx())
   await handleCommand('degrade strict', makeCtx())
   await handleCommand('status', makeCtx())
-  assert.match(notices.at(-1).msg, /Mode:\s+bridge\s+\|\s+Cloak:\s+off\s+\|\s+Quota:\s+cloudcode\s+\|\s+Default effort:\s+xhigh/)
+  assert.match(notices.at(-1).msg, /Mode:\s+bridge\s+\|\s+Cloak:\s+off\s+\|\s+Quota:\s+cloudcode\s+\|\s+Default effort:\s+xhigh.*Rotate:\s+≤10%/)
   await handleCommand('quota', makeCtx())
   assert.match(notices.at(-1).msg, /Quota \[default\]/)
   await handleCommand('patch', makeCtx())
@@ -574,6 +587,7 @@ test('registerAntigravityExtension wires provider, /agy commands & TUI menus, fo
   assert.equal(saved.engineMode, 'bridge')
   assert.equal(saved.promptCloak, false)
   assert.equal(saved.quotaSource, 'cloudcode')
+  assert.equal(saved.quotaSwitchThreshold, 10)
   assert.equal(saved.defaultEffort, 'xhigh')
   assert.equal(saved.contextWindow, 524_288)
   assert.equal(saved.degradeAction, 'legacy')
@@ -586,6 +600,12 @@ test('registerAntigravityExtension wires provider, /agy commands & TUI menus, fo
   selectQueue.push('quota-source — Switch quota source (cli / cloudcode)', 'cli')
   await handleCommand('', makeCtx())
   assert.equal(runtime.quotaSource(), 'cli')
+
+  selectQueue.push('quota-rotate — Set proactive quota rotation threshold (5% / 10% / 20% / off)', '0 — Exhausted only (0% / quota error)')
+  await handleCommand('', makeCtx())
+  assert.equal(runtime.quotaSwitchThreshold(), 0)
+  await handleCommand('quota-rotate 5', makeCtx())
+  assert.equal(runtime.quotaSwitchThreshold(), 5)
 
   selectQueue.push('mode — Switch engine mode (native / bridge)', 'native')
   await handleCommand('', makeCtx())
@@ -605,8 +625,9 @@ test('registerAntigravityExtension wires provider, /agy commands & TUI menus, fo
   await handleCommand('accounts list', makeCtx())
   assert.match(notices.at(-1).msg, /work/)
 
-  // /agy accounts import-dsh against temp DSH_HOME fixture
+  // /agy accounts import-dsh against temp DSH_HOME fixture (both storages/ and legacy cache/)
   const dshFixture = mkdtempSync(join(tmpdir(), 'pi-agy-cmd-dsh-'))
+  mkdirSync(join(dshFixture, 'storages', 'antigravity-acp', 'accounts', 'imported-storage', 'home'), { recursive: true })
   mkdirSync(join(dshFixture, 'cache', 'antigravity-acp', 'accounts', 'imported-1', 'home'), { recursive: true })
   const prevDsh = process.env.DSH_HOME
   process.env.DSH_HOME = dshFixture
@@ -616,6 +637,7 @@ test('registerAntigravityExtension wires provider, /agy commands & TUI menus, fo
     if (prevDsh === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = prevDsh
   }
+  assert.ok(runtime.accounts().some(a => a.id === 'imported-storage'))
   assert.ok(runtime.accounts().some(a => a.id === 'imported-1'))
 
   confirmQueue.push(true)
