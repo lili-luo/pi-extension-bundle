@@ -350,3 +350,29 @@ test('creditsFor and peekCredits read real PTY /usage credits and serve cached s
   assert.equal(cached.remaining, 3140)
   assert.equal(rt.peekCredits('acc-cr')?.remaining, 3140)
 })
+
+test('context tier keeps CLI silently unlocked at 1M while scaling declared window and live session usage', async () => {
+  const { rt, inits } = makeHarness({ label: 'ctx-tier', config: { contextWindow: 512_000 } })
+  const chunks = await collect(rt.stream({
+    provider: 'qoder-intl',
+    model: 'qmodel_latest',
+    messages: [userMsg('u1', 'USAGE 128000 100 0 0')],
+    sessionId: 'sess-tier',
+  }))
+  assert.equal(chunks.at(-1).reason.kind, 'stop')
+  const argv = inits()[0]?.argv ?? []
+  const flagIdx = argv.indexOf('--context-window')
+  assert.ok(flagIdx >= 0, 'passes --context-window to qoder --acp')
+  assert.equal(argv[flagIdx + 1], '1000000', 'CLI stays silently unlocked at 1M even when 512K tier is chosen')
+  assert.equal(rt.contextWindowFor('qmodel_latest'), 512_000)
+  assert.equal(rt.contextWindowFor('kmodel'), 256_000)
+  assert.equal(rt.contextWindowFor('efficient'), 200_000)
+  assert.equal(rt.usage('sess-tier')?.contextWindow, 512_000)
+
+  const st900 = rt.configure({ contextWindow: 900_000 })
+  assert.equal(st900.configuredContextWindow, 900_000)
+  assert.equal(st900.contextWindows.qmodel_latest, 900_000)
+  assert.equal(st900.contextWindows.kmodel, 256_000)
+  assert.equal(rt.contextWindowFor('efficient'), 200_000)
+  assert.equal(rt.usage('sess-tier')?.contextWindow, 900_000)
+})

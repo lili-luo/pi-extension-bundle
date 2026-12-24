@@ -1263,7 +1263,21 @@ export function registerQoderExtension(
     if (cmd === 'context') {
       let rawVal = rest[0]
       if (rawVal === undefined && ctx.hasUI) {
-        rawVal = await ctx.ui.input(`Context window tokens (auto/0, 128k, 200k, 256k, 1m; current: ${runtime.configuredContextWindow()})`, String(runtime.configuredContextWindow()))
+        const configured = runtime.configuredContextWindow()
+        const currentLabel = configured === 0
+          ? 'Auto (1M)'
+          : (configured >= 1_000_000
+            ? '1M'
+            : (configured % 1024 === 0 ? `${configured / 1024}K` : `${Math.round(configured / 1000)}K`))
+        const picked = await ctx.ui.select(`Context window (current: ${currentLabel})`, [
+          'auto — Auto (1M; Efficient 200K)',
+          '900k — 900K',
+          '512k — 512K',
+          '256k — 256K',
+          '200k — 200K',
+        ])
+        if (!picked) return
+        rawVal = picked.split(' ')[0]!
       }
       if (rawVal === undefined) {
         ctx.ui.notify(`Current contextWindow: ${runtime.contextWindow()} (configured: ${runtime.configuredContextWindow()})`, 'info')
@@ -1271,11 +1285,11 @@ export function registerQoderExtension(
       }
       const parsed = parseContextTokens(rawVal)
       if (parsed === undefined) {
-        ctx.ui.notify('Invalid context window. Use auto, 0, 128k, 200k, 256k, 1m, or integer 0..1048576.', 'error')
+        ctx.ui.notify('Invalid context window. Use auto, 0, 200k, 256k, 512k, 900k, 1m, or integer 0..1048576.', 'error')
         return
       }
       applySettingPatch({ contextWindow: parsed }, ctx)
-      ctx.ui.notify(`Qoder contextWindow set to ${parsed === 0 ? 'auto' : parsed.toLocaleString('en-US')}.`, 'info')
+      ctx.ui.notify(`Qoder contextWindow set to ${parsed === 0 ? 'auto (1M)' : parsed.toLocaleString('en-US')}.`, 'info')
       return
     }
 
@@ -1358,7 +1372,7 @@ export function registerQoderExtension(
         { value: 'login', label: 'login — Browser authorization link login' },
         { value: 'models', label: 'models — List models or set allowlist' },
         { value: 'effort', label: 'effort — low | medium | high | max' },
-        { value: 'context', label: 'context — auto | 128k | 200k | 256k | 1m' },
+        { value: 'context', label: 'context — auto (1M) | 900k | 512k | 256k | 200k' },
         { value: 'mcp', label: 'mcp — auto | http | stdio' },
         { value: 'concurrency', label: 'concurrency — per-account limit 1..16' },
         { value: 'rotate', label: 'rotate — on | off (non-10605 rate limit only)' },
@@ -1380,7 +1394,7 @@ export function registerQoderExtension(
         return ['on', 'off'].filter(v => v.startsWith(arg)).map(v => ({ value: `rotate ${v}`, label: v }))
       }
       if (sub === 'context') {
-        return ['auto', '0', '128k', '200k', '256k', '1m'].filter(v => v.startsWith(arg.toLowerCase())).map(v => ({ value: `context ${v}`, label: v }))
+        return ['auto', '200k', '256k', '512k', '900k', '1m'].filter(v => v.startsWith(arg.toLowerCase())).map(v => ({ value: `context ${v}`, label: v }))
       }
       if (sub === 'models' && parts.length === 2) {
         return ['list', 'allow', 'reset'].filter(v => v.startsWith(arg)).map(v => ({ value: `models ${v}`, label: v }))

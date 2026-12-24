@@ -83,7 +83,7 @@ pi -e ./pi-qoder-acp --list-models
 | `/qoder login [accountId]` | 生成官方浏览器授权链接（默认 `default`），打印链接并轮询 `runtime.pollLogin(id)` 直至完成、过期或超时取消 |
 | `/qoder models [list\|allow <ids...>\|reset]` | `list` 查看模型 ID、上下文窗口、支持思考档与积分倍率；`allow` 设置模型白名单；`reset` 清空白名单与隐藏规则 |
 | `/qoder effort [low\|medium\|high\|max]` | 查看或设置默认思考强度（持久化并即时生效） |
-| `/qoder context [auto\|0\|128k\|200k\|256k\|1m]` | 设置全局上下文窗口覆盖；`auto`/`0` 恢复按模型目录窗口（支持任意整数 token 数） |
+| `/qoder context [auto\|900k\|512k\|256k\|200k\|1m]` | 选择上下文档位（交互模式直接弹出 `Auto (1M)` / `900K` / `512K` / `256K` / `200K` 选择器；底层 `qoder --acp` 始终静默保持 `--context-window 1000000`，仅调整 Pi 声明窗口与压缩阈值） |
 | `/qoder mcp [auto\|http\|stdio]` | 设置工具桥 MCP 传输方式：`auto` 优先 HTTP、不可用时回退 stdio |
 | `/qoder concurrency [1..16]` | 设置单账号最大并发请求数（默认 `2`，防风控保守值） |
 | `/qoder rotate [on\|off]` | 控制非 10605 的普通 429 限流是否允许跨账号轮换（默认 `off`；**10605 永不换号**） |
