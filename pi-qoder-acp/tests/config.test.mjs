@@ -55,6 +55,7 @@ test('defaultConfig targets Qoder International with conservative concurrency de
   assert.deepEqual(cfg.systemProfile, { env: {}, contextWindow: 0, visibleModels: [], priority: 1, weight: 1 })
   assert.equal(cfg.rotateOnRateLimit, false)
   assert.equal(cfg.showCreditMultiplier, true)
+  assert.deepEqual(cfg.checkin, { enabled: false, time: '10:05' })
   assert.deepEqual([...EFFORTS], ['low', 'medium', 'high', 'max'])
   assert.deepEqual([...MCP_TRANSPORTS], ['auto', 'http', 'stdio'])
 })
@@ -118,6 +119,21 @@ test('saveConfigFile writes 0600 atomically and loadConfigFile roundtrips and ha
   assert.equal(corrupt.existed, true)
   assert.equal(corrupt.config.provider, 'qoder-intl')
   assert.match(corrupt.warning ?? '', /failed to read config/)
+})
+
+test('checkin schedule and unlimited per-account concurrency persist without changing opt-in defaults', () => {
+  const file = join(tmpDir('checkin-persist'), 'qoder-acp.json')
+  const cfg = validateConfig({ maxConcurrentPerAccount: 0, checkin: { enabled: true, time: '11:30' } })
+  assert.equal(cfg.maxConcurrentPerAccount, 0)
+  assert.deepEqual(cfg.checkin, { enabled: true, time: '11:30' })
+  saveConfigFile(cfg, file)
+  assert.equal(loadConfigFile(file).config.maxConcurrentPerAccount, 0)
+  assert.deepEqual(loadConfigFile(file).config.checkin, { enabled: true, time: '11:30' })
+  const safe = validateConfig({ checkin: { enabled: 'yes', time: '25:99' } })
+  assert.deepEqual(safe.checkin, { enabled: false, time: '10:05' })
+  const cn = validateConfig({ site: 'cn' })
+  assert.equal(cn.provider, 'qoder')
+  assert.equal(cn.displayName, 'Qoder')
 })
 
 test('validateConfig clamps invalid fields, current unwraps wrappers, and as* narrow enums', () => {

@@ -95,6 +95,10 @@ const toolMsg = (id, toolCallId, text) => ({
   toolCallId,
   content: [{ type: 'text', text }],
 })
+const assistantTextMsg = (id, text) => ({
+  id, role: 'assistant', content: [{ type: 'text', text }],
+  source: { kind: 'model', provider: 'qoder-intl', model: 'auto' },
+})
 
 async function collect(stream) {
   const out = []
@@ -375,4 +379,66 @@ test('context tier keeps CLI silently unlocked at 1M while scaling declared wind
   assert.equal(st900.contextWindows.kmodel, 256_000)
   assert.equal(rt.contextWindowFor('efficient'), 200_000)
   assert.equal(rt.usage('sess-tier')?.contextWindow, 900_000)
+})
+
+test('zero disables only per-account admission while global request capacity remains', async () => {
+  const { rt, prompts } = makeHarness({ label: 'unlimited', maxConcurrentPerAccount: 0 })
+  const results = await Promise.all([1, 2, 3].map(index => collect(rt.stream({
+    provider: 'qoder-intl', model: 'auto', sessionId: `unlimited-${index}`,
+    messages: [userMsg(`u${index}`, 'SLEEP 400')], tools: [],
+  }))))
+  assert.equal(prompts().length, 3)
+  assert.ok(results.every(chunks => finishOf(chunks).kind === 'stop'))
+  assert.equal(rt.configure({ maxConcurrentPerAccount: -1 }).maxConcurrentPerAccount, 1)
+  assert.equal(rt.configure({ maxConcurrentPerAccount: 0.1 }).maxConcurrentPerAccount, 1)
+  assert.equal(rt.configure({ maxConcurrentPerAccount: 0 }).maxConcurrentPerAccount, 0)
+  assert.equal(rt.configure({ maxConcurrentPerAccount: 2 }).maxConcurrentPerAccount, 2)
+})
+
+test('invalid account layouts fail before any live override is committed', () => {
+  const { rt } = makeHarness({ label: 'atomic-layout' })
+  const before = rt.status()
+  assert.throws(() => rt.configure({
+    maxConcurrentPerAccount: 0,
+    accounts: [{ id: 'default', displayName: 'Conflict', home: '', enabled: true, env: {}, contextWindow: 0, visibleModels: [] }],
+  }), /duplicate account id.*default/)
+  assert.equal(rt.status().maxConcurrentPerAccount, before.maxConcurrentPerAccount)
+  assert.deepEqual(rt.status().accounts.map(a => a.id), before.accounts.map(a => a.id))
+  assert.doesNotThrow(() => rt.validateConfiguration({ maxConcurrentPerAccount: 0 }))
+})
+
+test('main-session credits accumulate across model and history rebuilds without regressing', async () => {
+  const { rt, prompts } = makeHarness({ label: 'ledger' })
+  const base = { provider: 'qoder-intl', sessionId: 'credits-ledger', tools: [] }
+  let history = [userMsg('u1', 'CREDITS 2')]
+  let chunks = await collect(rt.stream({ ...base, model: 'auto', messages: history }))
+  assert.equal(rt.usage(base.sessionId).totalCredits, 2)
+  history = [...history, assistantTextMsg('a1', textOf(chunks)), userMsg('u2', 'CREDITS 3')]
+  chunks = await collect(rt.stream({ ...base, model: 'auto', messages: history }))
+  assert.equal(rt.usage(base.sessionId).totalCredits, 3)
+  assert.equal(prompts()[0].session, prompts()[1].session)
+  history = [...history, assistantTextMsg('a2', textOf(chunks)), userMsg('u3', 'CREDITS 1')]
+  chunks = await collect(rt.stream({ ...base, model: 'fast', messages: history }))
+  assert.equal(finishOf(chunks).kind, 'stop')
+  assert.notEqual(prompts()[1].session, prompts()[2].session)
+  assert.equal(rt.usage(base.sessionId).totalCredits, 4)
+  chunks = await collect(rt.stream({ ...base, model: 'fast', messages: [userMsg('compact', 'CREDITS 0.5')] }))
+  assert.equal(rt.usage(base.sessionId).totalCredits, 4.5)
+})
+
+test('a parked parent yields its account permit and reacquires before tool-result delivery', async () => {
+  const { rt, prompts } = makeHarness({ label: 'parked-permit', maxConcurrentPerAccount: 1, config: { admissionTimeoutMs: 250 } })
+  const input = userMsg('u1', 'CALL read_file {"path":"a.txt"}')
+  const base = { provider: 'qoder-intl', model: 'auto', tools: [readTool] }
+  const parked = await collect(rt.stream({ ...base, sessionId: 'parked-parent', messages: [input] }))
+  assert.equal(finishOf(parked).kind, 'tool-calls')
+  const [call] = callsOf(parked)
+  const child = await collect(rt.stream({ ...base, sessionId: 'parked-child', messages: [userMsg('child', 'hello')] }))
+  assert.equal(finishOf(child).kind, 'stop')
+  const resumed = await collect(rt.stream({ ...base, sessionId: 'parked-parent', messages: [
+    input, assistantToolMsg('a1', call), toolMsg('t1', call.id, 'finished'),
+  ] }))
+  assert.equal(finishOf(resumed).kind, 'stop')
+  assert.equal(textOf(resumed), 'RESULT(read_file)=finished')
+  assert.equal(prompts().length, 2)
 })

@@ -7,15 +7,21 @@ import { appendFileSync, mkdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent'
 import { loadConfigFile, getPluginHomeDir } from './config.ts'
-import { registerQoderExtension, resolveInlineImage } from './pi-bridge.ts'
+import { createQoderCheckinService, registerQoderExtension, resolveInlineImage } from './pi-bridge.ts'
 import { reapOrphanQoderProcesses } from './preflight.ts'
 import { QoderRuntime } from './runtime.ts'
 import { createNodeAcpSpawner, createNodeCommandRunner } from './subprocess.ts'
 
 export type { Config } from './config.ts'
+export { QoderCheckinService } from './checkin.ts'
 export { QoderRuntime } from './runtime.ts'
 export { FALLBACK_MODELS } from './catalog.ts'
 export const name = 'pi-qoder-acp'
+
+/** Check-in timer cadence; the service schedule decides whether a tick runs. */
+const CHECKIN_TICK_MS = 60_000
+/** First tick after load, so a missed slot (sleep, restart) catches up promptly. */
+const CHECKIN_BOOT_DELAY_MS = 15_000
 
 function appendLog(logPath: string, level: 'INFO' | 'WARN', message: string): void {
   try {
@@ -63,7 +69,30 @@ export default function (pi: ExtensionAPI): void {
     isSubagentSession: sessionId => isSubagentFn?.(sessionId) ?? false,
   })
 
-  const bridge = registerQoderExtension(pi, runtime, configState)
+  const checkin = createQoderCheckinService(runtime, configState)
+  let checkinDisposed = false
+  const tickCheckin = (): void => {
+    if (checkinDisposed) return
+    void checkin.tick().catch(() => {
+      if (!checkinDisposed) warn('pi-qoder-acp: daily check-in tick failed')
+    })
+  }
+  const bootCheckinTimer = setTimeout(tickCheckin, CHECKIN_BOOT_DELAY_MS)
+  const checkinTimer = setInterval(tickCheckin, CHECKIN_TICK_MS)
+  bootCheckinTimer.unref?.()
+  checkinTimer.unref?.()
+  let checkinDisposePromise: Promise<void> | undefined
+  const disposeCheckin = (): Promise<void> => {
+    checkinDisposed = true
+    clearTimeout(bootCheckinTimer)
+    clearInterval(checkinTimer)
+    checkinDisposePromise ??= checkin.dispose()
+    return checkinDisposePromise
+  }
+
+  const bridge = registerQoderExtension(pi, runtime, configState, {
+    checkin: { service: checkin, stateDir: runtime.status().configDir, dispose: disposeCheckin },
+  })
   refreshProviderFn = bridge.refreshProvider
   isSubagentFn = bridge.isSubagentSession
 

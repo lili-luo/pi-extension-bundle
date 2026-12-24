@@ -9,7 +9,10 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync,
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
 import type { PoolAccountProfile } from './acp-account-pool.ts'
+import { normalizeCheckinConfig, type CheckinConfig } from './checkin.ts'
 import { SITES, type QoderSite } from './site.ts'
+
+export type { CheckinConfig }
 
 /** Reasoning effort ids Pi exposes for Qoder; raw Qoder values map onto them. */
 export const EFFORTS = ['low', 'medium', 'high', 'max'] as const
@@ -57,6 +60,11 @@ export interface Config {
   systemProfile: SystemProfile
   rotateOnRateLimit: boolean
   showCreditMultiplier: boolean
+  /**
+   * Daily Qoder credit check-in. Disabled by default: check-in uses an
+   * undocumented community API and only runs after explicit opt-in.
+   */
+  checkin: CheckinConfig
 }
 
 /** Proxy environment variable names managed by `envWithProxy`. */
@@ -110,6 +118,7 @@ export function defaultConfig(): Config {
     systemProfile: { env: {}, contextWindow: 0, visibleModels: [], priority: 1, weight: 1 },
     rotateOnRateLimit: false,
     showCreditMultiplier: true,
+    checkin: { enabled: false, time: '10:05' },
   }
 }
 
@@ -211,7 +220,7 @@ export function validateConfig(raw: unknown): Config {
     mcpTransport: asMcpTransport(typeof rec.mcpTransport === 'string' ? rec.mcpTransport : undefined) ?? base.mcpTransport,
     maxLiveSessions: intInRange(rec.maxLiveSessions, 1, 64, base.maxLiveSessions),
     maxConcurrentRequests: intInRange(rec.maxConcurrentRequests, 1, 256, base.maxConcurrentRequests),
-    maxConcurrentPerAccount: intInRange(rec.maxConcurrentPerAccount, 1, 16, base.maxConcurrentPerAccount),
+    maxConcurrentPerAccount: intInRange(rec.maxConcurrentPerAccount, 0, 16, base.maxConcurrentPerAccount),
     maxIdleMs: intInRange(rec.maxIdleMs, 1_000, Number.MAX_SAFE_INTEGER, base.maxIdleMs),
     queueNoticeMs: intInRange(rec.queueNoticeMs, 1_000, Number.MAX_SAFE_INTEGER, base.queueNoticeMs),
     idleSessionTtlMs: intInRange(rec.idleSessionTtlMs, 10_000, Number.MAX_SAFE_INTEGER, base.idleSessionTtlMs),
@@ -231,6 +240,7 @@ export function validateConfig(raw: unknown): Config {
     },
     rotateOnRateLimit: booleanValue(rec.rotateOnRateLimit, base.rotateOnRateLimit),
     showCreditMultiplier: booleanValue(rec.showCreditMultiplier, base.showCreditMultiplier),
+    checkin: normalizeCheckinConfig(rec.checkin),
   }
 }
 

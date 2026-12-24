@@ -1,12 +1,13 @@
 {
   "name": "pi-qoder-acp",
-  "version": "0.1.3",
-  "description": "Pi Coding Agent extension provider for Qoder Intl (qoder --acp) over ACP v1 with HTTP/stdio MCP tool bridging, model credit multipliers, quota probing, headless browser-link login, and multi-account pool.",
+  "version": "0.2.0",
+  "description": "Pi Coding Agent extension provider for Qoder CN/Intl (`qodercn --acp` / `qoder --acp`) with HTTP/stdio MCP tool bridging, cross-rebuild session credits, optional daily community check-in, headless login, and multi-account isolation.",
   "keywords": [
     "pi-package",
     "pi-extension",
     "qoder",
     "qoder-intl",
+    "qodercn",
     "acp",
     "llm-provider"
   ],

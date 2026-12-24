@@ -7,6 +7,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync, chmodSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
+import { normalizeCheckinConfig } from "./checkin.js";
 import { SITES } from "./site.js";
 /** Reasoning effort ids Pi exposes for Qoder; raw Qoder values map onto them. */
 export const EFFORTS = ['low', 'medium', 'high', 'max'];
@@ -59,6 +60,7 @@ export function defaultConfig() {
         systemProfile: { env: {}, contextWindow: 0, visibleModels: [], priority: 1, weight: 1 },
         rotateOnRateLimit: false,
         showCreditMultiplier: true,
+        checkin: { enabled: false, time: '10:05' },
     };
 }
 /**
@@ -151,7 +153,7 @@ export function validateConfig(raw) {
         mcpTransport: asMcpTransport(typeof rec.mcpTransport === 'string' ? rec.mcpTransport : undefined) ?? base.mcpTransport,
         maxLiveSessions: intInRange(rec.maxLiveSessions, 1, 64, base.maxLiveSessions),
         maxConcurrentRequests: intInRange(rec.maxConcurrentRequests, 1, 256, base.maxConcurrentRequests),
-        maxConcurrentPerAccount: intInRange(rec.maxConcurrentPerAccount, 1, 16, base.maxConcurrentPerAccount),
+        maxConcurrentPerAccount: intInRange(rec.maxConcurrentPerAccount, 0, 16, base.maxConcurrentPerAccount),
         maxIdleMs: intInRange(rec.maxIdleMs, 1_000, Number.MAX_SAFE_INTEGER, base.maxIdleMs),
         queueNoticeMs: intInRange(rec.queueNoticeMs, 1_000, Number.MAX_SAFE_INTEGER, base.queueNoticeMs),
         idleSessionTtlMs: intInRange(rec.idleSessionTtlMs, 10_000, Number.MAX_SAFE_INTEGER, base.idleSessionTtlMs),
@@ -171,6 +173,7 @@ export function validateConfig(raw) {
         },
         rotateOnRateLimit: booleanValue(rec.rotateOnRateLimit, base.rotateOnRateLimit),
         showCreditMultiplier: booleanValue(rec.showCreditMultiplier, base.showCreditMultiplier),
+        checkin: normalizeCheckinConfig(rec.checkin),
     };
 }
 /** Load config JSON from disk, falling back to defaults on absence or parse error. */

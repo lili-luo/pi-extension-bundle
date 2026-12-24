@@ -454,11 +454,47 @@ test('/qoder subcommands, autocomplete, footer status, and session lifecycle', a
   await handle('concurrency 99', ctx)
   assert.equal(rt.maxConcurrentPerAccount(), 5)
   assert.equal(ctx.notifications.at(-1).type, 'error')
+  await handle('concurrency off', ctx)
+  assert.equal(rt.maxConcurrentPerAccount(), 0)
+  assert.equal(configState.config.maxConcurrentPerAccount, 0)
+  assert.match(ctx.lastNotification(), /global maxConcurrentRequests limit/)
+  await handle('concurrency 2', ctx)
+  assert.equal(rt.maxConcurrentPerAccount(), 2)
 
   await handle('rotate on', ctx)
   assert.equal(rt.rotateOnRateLimit(), true)
   await handle('rotate off', ctx)
   assert.equal(rt.rotateOnRateLimit(), false)
+
+  // Check-in commands stay local until a configured account is explicitly run.
+  await handle('checkin-status', ctx)
+  assert.match(ctx.lastNotification(), /Auto: off/)
+  assert.match(ctx.lastNotification(), /credential=no/)
+  await handle('checkin-auto on 11:30', ctx)
+  assert.deepEqual(configState.config.checkin, { enabled: true, time: '11:30' })
+  assert.deepEqual(loadConfigFile(configPath).config.checkin, { enabled: true, time: '11:30' })
+  await handle('checkin-auto 25:99', ctx)
+  assert.equal(ctx.notifications.at(-1).type, 'warning')
+  assert.deepEqual(configState.config.checkin, { enabled: true, time: '11:30' })
+  await handle('checkin', ctx)
+  assert.match(ctx.lastNotification(), /auth_required/)
+  await handle('checkin-credential default', ctx)
+  assert.match(ctx.lastNotification(), /dialog UI/)
+
+  const credentialCtx = createMockCtx()
+  credentialCtx.hasUI = true
+  credentialCtx.inputQueue.push('Bearer dt-test-private', '', '{"Cosy-MachineId":"example-device"}')
+  await handle('checkin-credential default', credentialCtx)
+  assert.ok(credentialCtx.notifications.some(n => /no password masking/i.test(n.message)))
+  assert.ok(credentialCtx.notifications.every(n => !n.message.includes('dt-test-private') && !n.message.includes('example-device')))
+  await handle('checkin-status', credentialCtx)
+  assert.match(credentialCtx.lastNotification(), /credential=yes/)
+  assert.match(credentialCtx.lastNotification(), /device=no/, 'partial device JSON does not masquerade as complete')
+  await handle('checkin-credential default clear', credentialCtx)
+  await handle('checkin-status', credentialCtx)
+  assert.match(credentialCtx.lastNotification(), /credential=no/)
+  await handle('checkin-auto off', ctx)
+  assert.equal(configState.config.checkin.enabled, false)
 
   // accounts lifecycle and socks5h rejection
   await handle('accounts add acc-one Work', ctx)
@@ -524,9 +560,11 @@ test('/qoder subcommands, autocomplete, footer status, and session lifecycle', a
   assert.equal(rt.accounts().some(a => a.email === 'user@example.com'), true)
 
   // Inject queue-suspected usage state for this session and re-sync via model_select.
-  rt.sessionUsage.set('sess-footer', { sessionId: 'sess-footer', model: 'auto', queueSuspected: true, updatedAt: new Date().toISOString() })
+  rt.sessionUsage.set('sess-footer', { sessionId: 'sess-footer', model: 'auto', totalCredits: 42.5, queueSuspected: true, updatedAt: new Date().toISOString() })
   await pi.emit('model_select', fctx)
   assert.match(fctx.statuses.get('qoder-intl') ?? '', /queued/)
+  assert.match(fctx.statuses.get('qoder-intl') ?? '', /session 42\.5 cr/)
+  assert.match(fctx.statuses.get('qoder-intl') ?? '', /90% left/)
 
   // Switching away to a different provider clears footer status.
   const otherCtx = createMockCtx('sess-other')
@@ -541,6 +579,9 @@ test('/qoder subcommands, autocomplete, footer status, and session lifecycle', a
   assert.equal(cmdDef.getArgumentCompletions('context 2')[0].value, 'context 200k')
   assert.ok(cmdDef.getArgumentCompletions('context 9').some(item => item.value === 'context 900k'))
   assert.ok(cmdDef.getArgumentCompletions('context 5').some(item => item.value === 'context 512k'))
+  assert.ok(cmdDef.getArgumentCompletions('checkin-a').some(item => item.value === 'checkin-auto'))
+  assert.ok(cmdDef.getArgumentCompletions('checkin-auto o').some(item => item.value === 'checkin-auto on'))
+  assert.ok(cmdDef.getArgumentCompletions('concurrency o').some(item => item.value === 'concurrency off'))
   ctx = createMockCtx()
   ctx.hasUI = true
   ctx.selectQueue.push('900k — 900K')

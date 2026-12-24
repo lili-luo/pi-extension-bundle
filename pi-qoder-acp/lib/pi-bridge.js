@@ -8,8 +8,10 @@
  * provider, `/qoder` command surface, footer status, and clean shutdown.
  * @module pi-qoder-acp/pi-bridge
  */
+import { join } from 'node:path';
 import { calculateCost, createAssistantMessageEventStream, getCurrentSystemPrompt, getCurrentTools, getSystemMessageText, parseStreamingJson, parseToolCallArguments, renderSystemMessageUpdate, } from '@earendil-works/pi-ai';
 import { FALLBACK_MODELS, creditMultiplierBadgeFor, effortsFromValues, EFFORT_NAMES } from "./catalog.js";
+import { QoderCheckinService, } from "./checkin.js";
 import { EFFORTS, MCP_TRANSPORTS, asEffort, asMcpTransport, envWithProxy, importFromDshConfig, proxyUrlFromEnv, saveConfigFile, } from "./config.js";
 import { buildLayouts } from "./acp-account-pool.js";
 import { isQueueLimitError, } from "./runtime.js";
@@ -659,12 +661,187 @@ export function parseOnOff(raw) {
         return false;
     return undefined;
 }
-function cachedRemainingText(runtime, accountId) {
+/** Strict `HH:MM` (00:00–23:59, UTC+8) automatic check-in time pattern. */
+const CHECKIN_TIME_RE = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
+function formatCreditValue(value) {
+    const rounded = Math.abs(value - Math.round(value)) < 1e-9 ? Math.round(value) : Math.round(value * 100) / 100;
+    return rounded.toLocaleString('en-US', { maximumFractionDigits: 2 });
+}
+function cachedCreditsView(runtime, accountId) {
     const snap = runtime.peekCredits(accountId);
-    if (snap !== undefined && typeof snap.remaining === 'number') {
-        return `${Math.round(snap.remaining).toLocaleString('en-US')} cr${snap.status === 'error' ? ' (stale)' : ''}`;
+    if (snap === undefined || typeof snap.remaining !== 'number' || !Number.isFinite(snap.remaining)) {
+        return { remainingText: '', percentText: '' };
     }
-    return '';
+    const remainingText = `${Math.round(snap.remaining).toLocaleString('en-US')} cr${snap.status === 'error' ? ' (stale)' : ''}`;
+    if (typeof snap.total !== 'number' || !Number.isFinite(snap.total) || snap.total <= 0) {
+        return { remainingText, percentText: '' };
+    }
+    const pct = Math.max(0, Math.min(100, Math.round((snap.remaining / snap.total) * 100)));
+    return { remainingText, percentText: `${pct}% left` };
+}
+function cachedRemainingText(runtime, accountId) {
+    return cachedCreditsView(runtime, accountId).remainingText;
+}
+/**
+ * Build the check-in service bound to the live runtime account pool and config.
+ * Account PATs come from the account environment overlay, then `extraEnv`.
+ */
+export function createQoderCheckinService(runtime, configState) {
+    const patEnv = runtime.site.patEnv;
+    const accounts = () => runtime.status().accounts.map((account) => {
+        let personalToken;
+        try {
+            const raw = runtime.accountEnvironment(account.id)?.[patEnv] ?? configState.config.extraEnv[patEnv];
+            if (typeof raw === 'string' && raw.trim().length > 0)
+                personalToken = raw.trim();
+        }
+        catch {
+            // Account disappeared between status and lookup.
+        }
+        return {
+            accountId: account.id,
+            label: account.label || account.email || account.id,
+            enabled: account.enabled,
+            ...(personalToken !== undefined ? { personalToken } : {}),
+        };
+    });
+    return new QoderCheckinService({
+        site: configState.config.site,
+        stateDir: runtime.status().configDir,
+        accounts,
+        config: () => configState.config.checkin,
+        onClaim: accountId => runtime.invalidateCredits(accountId),
+    });
+}
+function formatCheckinResultLine(result) {
+    const credits = result.credits !== undefined ? ` +${result.credits} cr` : '';
+    return `  - ${result.accountId}: ${result.state}${credits} — ${result.message} (window ${result.window}, ${result.at})`;
+}
+/** Format one manual or timer check-in batch for notification. */
+export function formatCheckinRunReport(run, displayName) {
+    const trigger = run.trigger === 'timer' ? 'automatic' : 'manual';
+    const lines = [`${displayName} daily 100 Credits check-in (${trigger}) at ${run.at}:`];
+    if (run.results.length === 0) {
+        lines.push('  (no accounts checked: no enabled account, cancelled, or outside the automatic window)');
+    }
+    else {
+        for (const result of run.results)
+            lines.push(formatCheckinResultLine(result));
+    }
+    return lines.join('\n');
+}
+/** Format local check-in state; performs no network or file writes. */
+export function formatCheckinStatusReport(status, displayName, stateDir) {
+    const cfg = status.config;
+    const lines = [
+        `${displayName} daily 100 Credits check-in (${status.site}) — local state`,
+        `Auto: ${cfg.enabled ? 'on' : 'off'} | Time: ${cfg.time} (UTC+8) | Window: ${status.window} (opens 10:00 UTC+8) | Running: ${status.running ? 'yes' : 'no'}`,
+        status.nextRun !== undefined ? `Next scheduled run: ${status.nextRun}` : 'Next scheduled run: none',
+    ];
+    if (status.lastRun !== undefined) {
+        const trigger = status.lastRun.trigger === 'timer' ? 'automatic' : 'manual';
+        lines.push(`Last run: ${trigger} at ${status.lastRun.at}`);
+        if (status.lastRun.results.length === 0)
+            lines.push('  (no results)');
+        for (const result of status.lastRun.results)
+            lines.push(formatCheckinResultLine(result));
+    }
+    else {
+        lines.push('Last run: none');
+    }
+    lines.push(`Accounts (${status.accounts.length}):`);
+    if (status.accounts.length === 0)
+        lines.push('  (none configured)');
+    for (const acct of status.accounts) {
+        const last = acct.lastResult !== undefined
+            ? `last=${acct.lastResult.state}${acct.lastResult.credits !== undefined ? `(+${acct.lastResult.credits} cr)` : ''} — ${acct.lastResult.message} (window ${acct.lastResult.window}, ${acct.lastResult.at})`
+            : 'last=none';
+        const label = acct.label.length > 0 && acct.label !== acct.accountId ? ` (${acct.label})` : '';
+        lines.push(`  - ${acct.accountId}${label} [${acct.enabled ? 'enabled' : 'disabled'}]: credential=${acct.hasCredential ? 'yes' : 'no'} | device=${acct.hasDevice ? 'yes' : 'no'} | ${last}`);
+    }
+    if (stateDir !== undefined) {
+        lines.push(`State dir: ${stateDir} (checkin-credentials.json and checkin-state.json, mode 0600)`);
+    }
+    return lines.join('\n');
+}
+function describeCheckinSchedule(status, displayName) {
+    const cfg = status.config;
+    return [
+        `${displayName} automatic check-in: ${cfg.enabled ? 'on' : 'off'} | time ${cfg.time} UTC+8 | window ${status.window} (opens 10:00 UTC+8)`,
+        status.nextRun !== undefined
+            ? `Next scheduled run: ${status.nextRun}`
+            : 'Next scheduled run: none (automatic check-in is off)',
+        'Automatic runs never fire before the 10:00 UTC+8 window opens.',
+    ].join('\n');
+}
+/** Parse `checkin-auto` arguments (`on|off` and/or `HH:MM`, in either order). */
+export function parseCheckinAutoArgs(tokens) {
+    if (tokens.length === 0 || tokens.length > 2)
+        return { ok: false };
+    let enabled;
+    let time;
+    for (const token of tokens) {
+        const onOff = parseOnOff(token);
+        if (onOff !== undefined) {
+            if (enabled !== undefined)
+                return { ok: false };
+            enabled = onOff;
+            continue;
+        }
+        if (CHECKIN_TIME_RE.test(token)) {
+            if (time !== undefined)
+                return { ok: false };
+            time = token;
+            continue;
+        }
+        return { ok: false };
+    }
+    if (enabled === undefined && time === undefined)
+        return { ok: false };
+    return {
+        ok: true,
+        ...(enabled !== undefined ? { enabled } : {}),
+        ...(time !== undefined ? { time } : {}),
+    };
+}
+function safeAccountIdForDisplay(accountId) {
+    return accountId.replace(/[\x00-\x1f\x7f]/g, '').slice(0, 64);
+}
+function safeCredentialError(error) {
+    const message = error instanceof Error ? error.message : '';
+    if (/^(?:accountId 无效|未找到指定账号|凭据|设备请求头)/.test(message))
+        return message;
+    return 'Credential update failed; nothing was saved.';
+}
+function normalizedTokenInput(raw) {
+    const trimmed = raw.trim();
+    const value = trimmed.replace(/^Bearer\s+/i, '').trim();
+    if (value.length === 0)
+        return { ok: true };
+    if (value.length > 8192 || /[\x00-\x20\x7f]/.test(value))
+        return { ok: false };
+    return { ok: true, value };
+}
+function parseDeviceHeadersInput(raw) {
+    const trimmed = raw.trim();
+    if (trimmed.length === 0)
+        return { ok: true, headers: {} };
+    let parsed;
+    try {
+        parsed = JSON.parse(trimmed);
+    }
+    catch {
+        return { ok: false };
+    }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed))
+        return { ok: false };
+    const headers = {};
+    for (const [key, value] of Object.entries(parsed)) {
+        if (typeof value !== 'string')
+            return { ok: false };
+        headers[key] = value;
+    }
+    return { ok: true, headers };
 }
 /** Format `/qoder status` text report. */
 export function formatStatusReport(runtime, config) {
@@ -756,6 +933,20 @@ export function registerQoderExtension(pi, runtime, configState, options = {}) {
     const subagentSessionIds = new Set();
     const sleepFn = options.sleep ?? ((ms) => delay(ms));
     const loginPollMs = options.loginPollIntervalMs ?? 1_500;
+    const displayName = () => configState.config.displayName || runtime.site.displayName;
+    const checkinService = options.checkin?.service ?? createQoderCheckinService(runtime, configState);
+    const checkinStateDir = options.checkin?.stateDir ?? runtime.status().configDir;
+    let checkinDisposed = false;
+    const disposeCheckin = async () => {
+        if (checkinDisposed)
+            return;
+        checkinDisposed = true;
+        if (options.checkin?.dispose !== undefined) {
+            await options.checkin.dispose();
+            return;
+        }
+        await checkinService.dispose();
+    };
     const streamSimple = createPiStreamSimple({
         runtime,
         getSessionId: () => activeSessionId,
@@ -796,14 +987,20 @@ export function registerQoderExtension(pi, runtime, configState, options = {}) {
         const usage = activeSessionId !== undefined ? runtime.usage(activeSessionId) : undefined;
         const enabledAccounts = runtime.accounts().filter(a => a.enabled);
         const targetAccountId = usage?.accountId ?? enabledAccounts[0]?.id;
-        const creditsText = targetAccountId !== undefined ? cachedRemainingText(runtime, targetAccountId) : '';
+        const credits = targetAccountId !== undefined ? cachedCreditsView(runtime, targetAccountId) : { remainingText: '', percentText: '' };
+        const totalCredits = usage?.totalCredits;
+        const sessionCreditsText = typeof totalCredits === 'number' && Number.isFinite(totalCredits)
+            ? `session ${formatCreditValue(totalCredits)} cr`
+            : '';
         const queueFlag = usage?.queueSuspected === true || (usage === undefined && runtime.status().lastTurn?.queueSuspected === true);
         const effort = runtime.defaultEffort();
         const parts = [
             'qoder-intl',
             effort,
             ...(queueFlag ? ['queued'] : []),
-            ...(creditsText.length > 0 ? [creditsText] : []),
+            ...(sessionCreditsText.length > 0 ? [sessionCreditsText] : []),
+            ...(credits.remainingText.length > 0 ? [credits.remainingText] : []),
+            ...(credits.percentText.length > 0 ? [credits.percentText] : []),
             ...(enabledAccounts.length > 1 ? [`${enabledAccounts.length} accts`] : []),
         ];
         ctx.ui.setStatus(FOOTER_STATUS_KEY, parts.join(' · '));
@@ -1045,6 +1242,116 @@ export function registerQoderExtension(pi, runtime, configState, options = {}) {
         }
         ctx.ui.notify('Unknown accounts subcommand. Use: list, add, login, enable, disable, remove, priority, proxy, import-dsh', 'warning');
     };
+    const runCheckinCredentialCommand = async (tokens, ctx) => {
+        let accountId = tokens[0];
+        let clear = false;
+        if (accountId?.toLowerCase() === 'clear') {
+            if (tokens.length !== 2) {
+                ctx.ui.notify('Usage: /qoder checkin-credential <accountId> [clear] (or /qoder checkin-credential clear <accountId>)', 'warning');
+                return;
+            }
+            clear = true;
+            accountId = tokens[1];
+        }
+        else if (tokens[1]?.toLowerCase() === 'clear') {
+            if (tokens.length !== 2) {
+                ctx.ui.notify('Usage: /qoder checkin-credential <accountId> [clear] (or /qoder checkin-credential clear <accountId>)', 'warning');
+                return;
+            }
+            clear = true;
+        }
+        else if (tokens.length > 1) {
+            ctx.ui.notify('Raw token arguments are not accepted. Use `/qoder checkin-credential <accountId>` in a dialog-capable UI, or set the account environment variable / credential file. Use `<accountId> clear` to remove a stored credential.', 'warning');
+            return;
+        }
+        const credentialFile = join(checkinStateDir, 'checkin-credentials.json');
+        if (accountId === undefined || accountId.length === 0) {
+            ctx.ui.notify([
+                'Usage: /qoder checkin-credential <accountId> [clear]',
+                'Interactive import requires Pi\'s dialog UI (TUI/RPC); raw token arguments are never accepted on the command line.',
+                `Headless alternatives: set ${runtime.site.patEnv} in the account env or extraEnv, or edit ${credentialFile} (mode 0600) manually.`,
+            ].join('\n'), 'warning');
+            return;
+        }
+        if (accountId.length > 256 || /[\x00-\x1f\x7f]/.test(accountId)) {
+            ctx.ui.notify('Invalid account id.', 'error');
+            return;
+        }
+        const displayId = safeAccountIdForDisplay(accountId);
+        const status = checkinService.status();
+        if (!status.accounts.some(a => a.accountId === accountId)) {
+            ctx.ui.notify(`Account "${displayId}" was not found in the Qoder account pool.`, 'error');
+            return;
+        }
+        if (clear) {
+            try {
+                const next = checkinService.setCredential(accountId, null);
+                const after = next.accounts.find(a => a.accountId === accountId);
+                const envNote = after?.hasCredential === true ? ` The account environment (${runtime.site.patEnv}) still provides a PAT.` : '';
+                ctx.ui.notify(`Stored credential cleared for "${displayId}".${envNote}`, 'info');
+            }
+            catch (error) {
+                ctx.ui.notify(safeCredentialError(error), 'error');
+            }
+            return;
+        }
+        if (!ctx.hasUI) {
+            ctx.ui.notify([
+                `Interactive credential import for "${displayId}" requires Pi\'s dialog UI; raw token arguments are never accepted.`,
+                `Headless alternatives: set ${runtime.site.patEnv} in the account env or extraEnv, or edit ${credentialFile} (mode 0600) manually.`,
+                `To remove a stored credential without any secret: /qoder checkin-credential ${displayId} clear`,
+            ].join('\n'), 'warning');
+            return;
+        }
+        ctx.ui.notify('Warning: Pi text input displays what you type (no password masking). Clear your screen afterward if needed. Tokens and header values are never echoed, logged, or accepted as command arguments.', 'warning');
+        const bearerRaw = await ctx.ui.input(`Bearer accessToken for "${displayId}" (optional; leave empty to skip; input is visible on screen)`, '');
+        if (bearerRaw === undefined) {
+            ctx.ui.notify('Credential update cancelled; nothing was saved.', 'info');
+            return;
+        }
+        const bearer = normalizedTokenInput(bearerRaw);
+        if (!bearer.ok) {
+            ctx.ui.notify('Bearer accessToken is invalid (contains whitespace/control characters or is too long). Nothing saved.', 'error');
+            return;
+        }
+        const patRaw = await ctx.ui.input(`Personal Access Token (PAT) for "${displayId}" (optional; leave empty to skip; input is visible on screen)`, '');
+        if (patRaw === undefined) {
+            ctx.ui.notify('Credential update cancelled; nothing was saved.', 'info');
+            return;
+        }
+        const pat = normalizedTokenInput(patRaw);
+        if (!pat.ok) {
+            ctx.ui.notify('PAT is invalid (contains whitespace/control characters or is too long). Nothing saved.', 'error');
+            return;
+        }
+        const headersRaw = await ctx.ui.input(`Real Cosy-* device headers JSON for "${displayId}" (optional; paste your own captured JSON object; leave empty to skip; input is visible on screen)`, '');
+        if (headersRaw === undefined) {
+            ctx.ui.notify('Credential update cancelled; nothing was saved.', 'info');
+            return;
+        }
+        const parsedHeaders = parseDeviceHeadersInput(headersRaw);
+        if (!parsedHeaders.ok) {
+            ctx.ui.notify('Device headers must be a JSON object whose values are strings. Nothing saved.', 'error');
+            return;
+        }
+        if (bearer.value === undefined && pat.value === undefined && Object.keys(parsedHeaders.headers).length === 0) {
+            ctx.ui.notify('Nothing to save: enter a Bearer token, PAT, or real device headers (use `clear` to remove a stored credential).', 'warning');
+            return;
+        }
+        const credential = {
+            ...(bearer.value !== undefined ? { accessToken: bearer.value } : {}),
+            ...(pat.value !== undefined ? { personalToken: pat.value } : {}),
+            headers: parsedHeaders.headers,
+        };
+        try {
+            const next = checkinService.setCredential(accountId, credential);
+            const after = next.accounts.find(a => a.accountId === accountId);
+            ctx.ui.notify(`Credential saved for "${displayId}" (0600): Bearer=${bearer.value !== undefined ? 'yes' : 'no'} | PAT=${pat.value !== undefined ? 'yes' : 'no'} | device=${after?.hasDevice === true ? 'complete' : 'incomplete'}.`, 'info');
+        }
+        catch (error) {
+            ctx.ui.notify(safeCredentialError(error), 'error');
+        }
+    };
     const handleCommand = async (rawArgs, ctx) => {
         const tokens = splitTokens(rawArgs);
         if (tokens.length === 0) {
@@ -1052,7 +1359,7 @@ export function registerQoderExtension(pi, runtime, configState, options = {}) {
                 ctx.ui.notify(formatStatusReport(runtime, configState.config), 'info');
                 return;
             }
-            const choice = await ctx.ui.select('Qoder Intl ACP (/qoder)', [
+            const choice = await ctx.ui.select(`${displayName()} ACP (/qoder)`, [
                 'status — Show runtime, CLI, concurrency, and accounts status',
                 'quota — Query remaining credits and plan quota',
                 'login — Generate browser login authorization URL',
@@ -1060,9 +1367,13 @@ export function registerQoderExtension(pi, runtime, configState, options = {}) {
                 'effort — Set default reasoning effort (low / medium / high / max)',
                 'context — Set context window override (auto / 200k / 256k / 1m)',
                 'mcp — Set MCP transport (auto / http / stdio)',
-                'concurrency — Set per-account concurrency ceiling (1..16)',
+                'concurrency — Set per-account concurrency ceiling (1..16, or off/0)',
                 'rotate — Toggle cross-account rotation on non-10605 rate limits (on / off)',
                 'accounts — Manage multi-account pool & import from DSH',
+                'checkin — Run daily 100 Credits check-in now (all or <accountId>)',
+                'checkin-status — Show check-in schedule and local account state',
+                'checkin-auto — Set automatic check-in on/off and HH:MM (UTC+8)',
+                'checkin-credential — Import (UI) or clear <accountId> check-in credential',
                 'refresh — Warmup model catalog and refresh credits',
             ]);
             if (!choice)
@@ -1073,6 +1384,63 @@ export function registerQoderExtension(pi, runtime, configState, options = {}) {
         const rest = tokens.slice(1);
         if (cmd === 'status') {
             ctx.ui.notify(formatStatusReport(runtime, configState.config), 'info');
+            return;
+        }
+        if (cmd === 'checkin') {
+            if (rest.length > 1) {
+                ctx.ui.notify('Usage: /qoder checkin [accountId]', 'warning');
+                return;
+            }
+            const accountArg = rest[0];
+            let run;
+            try {
+                run = await checkinService.run({
+                    ...(accountArg !== undefined ? { accountId: accountArg } : {}),
+                    trigger: 'manual',
+                });
+            }
+            catch {
+                ctx.ui.notify('Check-in failed unexpectedly; inspect `/qoder checkin-status` and try again.', 'error');
+                return;
+            }
+            const needsAttention = run.results.some(result => result.state === 'error' || result.state === 'auth_required' || result.state === 'device_required' || result.state === 'rate_limited');
+            ctx.ui.notify(formatCheckinRunReport(run, displayName()), needsAttention ? 'warning' : 'info');
+            syncFooterStatus(ctx);
+            return;
+        }
+        if (cmd === 'checkin-status') {
+            ctx.ui.notify(formatCheckinStatusReport(checkinService.status(), displayName(), checkinStateDir), 'info');
+            return;
+        }
+        if (cmd === 'checkin-auto') {
+            if (rest.length === 0) {
+                ctx.ui.notify(describeCheckinSchedule(checkinService.status(), displayName()), 'info');
+                return;
+            }
+            const current = checkinService.status().config;
+            const parsed = parseCheckinAutoArgs(rest);
+            if (!parsed.ok) {
+                ctx.ui.notify(`Usage: /qoder checkin-auto [on|off] [HH:MM] (current: ${current.enabled ? 'on' : 'off'} at ${current.time} UTC+8)`, 'warning');
+                return;
+            }
+            const next = {
+                enabled: parsed.enabled ?? current.enabled,
+                time: parsed.time ?? current.time,
+            };
+            const nextConfig = { ...configState.config, checkin: next };
+            try {
+                saveConfigFile(nextConfig, configState.configPath);
+            }
+            catch {
+                ctx.ui.notify('Failed to save check-in configuration; no changes applied.', 'error');
+                return;
+            }
+            configState.config = nextConfig;
+            ctx.ui.notify(`Saved. ${describeCheckinSchedule(checkinService.status(), displayName())}`, 'info');
+            return;
+        }
+        if (cmd === 'checkin-credential') {
+            await runCheckinCredentialCommand(rest, ctx);
             return;
         }
         if (cmd === 'quota') {
@@ -1189,13 +1557,21 @@ export function registerQoderExtension(pi, runtime, configState, options = {}) {
             return;
         }
         if (cmd === 'concurrency') {
-            const value = rest[0] !== undefined ? Number(rest[0]) : NaN;
-            if (rest[0] === undefined || !Number.isInteger(value) || value < 1 || value > 16) {
-                ctx.ui.notify(`Usage: /qoder concurrency <1..16> (current: ${runtime.maxConcurrentPerAccount()})`, rest[0] === undefined ? 'info' : 'error');
+            const raw = rest[0]?.trim().toLowerCase();
+            const value = raw === 'off'
+                ? 0
+                : (raw !== undefined && /^\d+$/.test(raw) ? Number(raw) : NaN);
+            if (raw === undefined || !Number.isInteger(value) || value < 0 || value > 16) {
+                ctx.ui.notify(`Usage: /qoder concurrency <1..16|off|0> (current: ${runtime.maxConcurrentPerAccount()}; 0/off disables the per-account limit, the global maxConcurrentRequests limit still applies)`, raw === undefined ? 'info' : 'error');
                 return;
             }
             applySettingPatch({ maxConcurrentPerAccount: value }, ctx);
-            ctx.ui.notify(`Per-account concurrency limit set to ${value}.`, 'info');
+            if (value === 0) {
+                ctx.ui.notify(`Per-account concurrency limit disabled (0). The global maxConcurrentRequests limit (${configState.config.maxConcurrentRequests}) still applies.`, 'info');
+            }
+            else {
+                ctx.ui.notify(`Per-account concurrency limit set to ${value}. The global maxConcurrentRequests limit (${configState.config.maxConcurrentRequests}) still applies.`, 'info');
+            }
             return;
         }
         if (cmd === 'rotate') {
@@ -1230,10 +1606,10 @@ export function registerQoderExtension(pi, runtime, configState, options = {}) {
             ctx.ui.notify(`Refreshed Qoder catalog (${runtime.catalog.list().length} live models) and account credits.`, 'info');
             return;
         }
-        ctx.ui.notify('Unknown /qoder subcommand. Available: status, quota, login, models, effort, context, mcp, concurrency, rotate, accounts, refresh', 'warning');
+        ctx.ui.notify('Unknown /qoder subcommand. Available: status, quota, login, models, effort, context, mcp, concurrency, rotate, accounts, checkin, checkin-status, checkin-auto, checkin-credential, refresh', 'warning');
     };
     pi.registerCommand('qoder', {
-        description: 'Manage Qoder Intl ACP provider (status, quota, login, models, effort, context, mcp, concurrency, rotate, accounts, refresh)',
+        description: `Manage ${displayName()} ACP provider (status, quota, login, models, effort, context, mcp, concurrency, rotate, accounts, checkin, checkin-status, checkin-auto, checkin-credential, refresh)`,
         getArgumentCompletions: (prefix) => {
             const trimmed = prefix.trimStart();
             const parts = trimmed.split(/\s+/);
@@ -1245,9 +1621,13 @@ export function registerQoderExtension(pi, runtime, configState, options = {}) {
                 { value: 'effort', label: 'effort — low | medium | high | max' },
                 { value: 'context', label: 'context — auto (1M) | 900k | 512k | 256k | 200k' },
                 { value: 'mcp', label: 'mcp — auto | http | stdio' },
-                { value: 'concurrency', label: 'concurrency — per-account limit 1..16' },
+                { value: 'concurrency', label: 'concurrency — per-account limit 1..16, or off/0 (global limit still applies)' },
                 { value: 'rotate', label: 'rotate — on | off (non-10605 rate limit only)' },
                 { value: 'accounts', label: 'accounts — Manage account pool' },
+                { value: 'checkin', label: 'checkin — Run daily 100 Credits check-in now (all or <accountId>)' },
+                { value: 'checkin-status', label: 'checkin-status — Show check-in schedule and local account state' },
+                { value: 'checkin-auto', label: 'checkin-auto — on | off | HH:MM (UTC+8)' },
+                { value: 'checkin-credential', label: 'checkin-credential — Import credential (UI) or <accountId> clear' },
                 { value: 'refresh', label: 'refresh — Warmup catalog and refresh credits' },
             ];
             if (parts.length <= 1) {
@@ -1275,6 +1655,60 @@ export function registerQoderExtension(pi, runtime, configState, options = {}) {
                 if (parts.length === 2) {
                     return acctCmds.filter(v => v.startsWith(arg)).map(v => ({ value: `accounts ${v}`, label: v }));
                 }
+            }
+            if (sub === 'checkin' && parts.length === 2) {
+                return runtime.accounts().map(a => a.id).filter(id => id.startsWith(arg)).map(id => ({ value: `checkin ${id}`, label: id }));
+            }
+            if (sub === 'checkin-auto') {
+                const lower = arg.toLowerCase();
+                if (parts.length === 2) {
+                    const items = [];
+                    for (const opt of ['on', 'off']) {
+                        if (opt.startsWith(lower))
+                            items.push({ value: `checkin-auto ${opt}`, label: `${opt} — Automatic check-in` });
+                    }
+                    if ('10:05'.startsWith(lower))
+                        items.push({ value: 'checkin-auto 10:05', label: '10:05 — Default daily time (UTC+8)' });
+                    return items;
+                }
+                if (parts.length === 3) {
+                    const second = parts[1] ?? '';
+                    const third = parts[2] ?? '';
+                    if (parseOnOff(second) !== undefined) {
+                        return '10:05'.startsWith(third)
+                            ? [{ value: `checkin-auto ${second} 10:05`, label: '10:05 — Daily time (UTC+8)' }]
+                            : null;
+                    }
+                    if (CHECKIN_TIME_RE.test(second)) {
+                        return ['on', 'off'].filter(opt => opt.startsWith(third.toLowerCase()))
+                            .map(opt => ({ value: `checkin-auto ${second} ${opt}`, label: opt }));
+                    }
+                }
+                return null;
+            }
+            if (sub === 'checkin-credential') {
+                if (parts.length === 2) {
+                    const items = runtime.accounts().map(a => a.id).filter(id => id.startsWith(arg)).map(id => ({ value: `checkin-credential ${id}`, label: id }));
+                    if ('clear'.startsWith(arg.toLowerCase()))
+                        items.push({ value: 'checkin-credential clear', label: 'clear — Clear a stored credential (no secret needed)' });
+                    return items;
+                }
+                if (parts.length === 3) {
+                    const second = parts[1] ?? '';
+                    const third = parts[2] ?? '';
+                    if (second.toLowerCase() === 'clear') {
+                        return runtime.accounts().map(a => a.id).filter(id => id.startsWith(third)).map(id => ({ value: `checkin-credential clear ${id}`, label: id }));
+                    }
+                    if ('clear'.startsWith(third.toLowerCase())) {
+                        return [{ value: `checkin-credential ${second} clear`, label: 'clear — Clear stored credential (no secret needed)' }];
+                    }
+                }
+                return null;
+            }
+            if (sub === 'concurrency' && parts.length === 2) {
+                return 'off'.startsWith(arg.toLowerCase())
+                    ? [{ value: 'concurrency off', label: 'off — Disable per-account limit (global limit still applies)' }]
+                    : null;
             }
             return null;
         },
@@ -1308,11 +1742,19 @@ export function registerQoderExtension(pi, runtime, configState, options = {}) {
     });
     pi.on('session_shutdown', async () => {
         disposed = true;
+        try {
+            await disposeCheckin();
+        }
+        catch {
+            // Check-in shutdown must not block runtime cleanup.
+        }
         await runtime.dispose();
     });
     return {
         refreshProvider,
         handleCommand,
         isSubagentSession: (sessionId) => subagentSessionIds.has(sessionId),
+        checkin: checkinService,
+        disposeCheckin,
     };
 }

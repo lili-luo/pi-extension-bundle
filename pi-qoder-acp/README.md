@@ -1,6 +1,6 @@
 # pi-qoder-acp
 
-面向 [Pi Coding Agent](https://pi.dev)（`@earendil-works/pi-coding-agent >= 1.7.0`）的 **Qoder 国际版（Qoder Intl）** 一级模型提供方扩展。通过本机官方 `qoder --acp` 进程直连 ACP v1 协议，把 Pi 的工具调用桥接进 Qoder 会话，并提供积分倍率目录、实时额度查询、无头浏览器授权链接登录、多账号隔离池和严格的 10605 风控防护。
+面向 [Pi Coding Agent](https://pi.dev)（`@earendil-works/pi-coding-agent >= 1.7.0`）的 **Qoder 国际版（Qoder Intl）** 一级模型提供方扩展，亦可通过 `site: "cn"` 切换国内版 `qodercn --acp`。通过本机官方 CLI 进程直连 ACP v1 协议，把 Pi 的工具调用桥接进 Qoder 会话，并提供积分倍率目录、实时额度查询、每日签到、无头浏览器授权链接登录、多账号隔离池和严格的 10605 风控防护。
 
 - Provider ID：`qoder-intl`（可在配置中修改 `provider`）
 - Pi API 标识：`qoder-acp`
@@ -85,7 +85,11 @@ pi -e ./pi-qoder-acp --list-models
 | `/qoder effort [low\|medium\|high\|max]` | 查看或设置默认思考强度（持久化并即时生效） |
 | `/qoder context [auto\|900k\|512k\|256k\|200k\|1m]` | 选择上下文档位（交互模式直接弹出 `Auto (1M)` / `900K` / `512K` / `256K` / `200K` 选择器；底层 `qoder --acp` 始终静默保持 `--context-window 1000000`，仅调整 Pi 声明窗口与压缩阈值） |
 | `/qoder mcp [auto\|http\|stdio]` | 设置工具桥 MCP 传输方式：`auto` 优先 HTTP、不可用时回退 stdio |
-| `/qoder concurrency [1..16]` | 设置单账号最大并发请求数（默认 `2`，防风控保守值） |
+| `/qoder concurrency [1..16\|off\|0]` | 设置单账号最大并发请求数（默认 `2`）；`off`/`0` 仅关闭单账号限制，全局请求/进程上限仍生效 |
+| `/qoder checkin [accountId]` | 对全部启用账号或指定账号执行一次每日签到，不更改自动签到开关 |
+| `/qoder checkin-status` | 只读显示自动签到配置、当前窗口与每账号凭据/设备配置及最近结果，不访问网络 |
+| `/qoder checkin-auto [on\|off] [HH:MM]` | 保存自动签到开关和 UTC+8 时间（默认关闭、`10:05`） |
+| `/qoder checkin-credential <accountId> [clear]` | 交互式配置或清除该账号的签到 PAT/Bearer 与真实设备 headers；密钥不作为命令参数接收 |
 | `/qoder rotate [on\|off]` | 控制非 10605 的普通 429 限流是否允许跨账号轮换（默认 `off`；**10605 永不换号**） |
 | `/qoder accounts list` | 列出全部账号（系统账号与沙箱账号、邮箱、优先级/权重、代理、缓存积分） |
 | `/qoder accounts add [id] [label]` | 新增独立沙箱账号（留空 `id` 自动分配 `acc-N`） |
@@ -119,7 +123,7 @@ pi -e ./pi-qoder-acp --list-models
 
 - 通过官方 CLI 的 `/usage` 表格读取套餐积分、附加包与团队资源包，解析逻辑支持逗号千分位、ANSI 清洗和明确错误分类（未登录、企业版、服务暂不可用）。
 - 缓存策略：120 秒内存 TTL + `credits-cache.json` 磁盘持久化（按凭据签名匹配）+ 单飞合并，消费后限频标记过期；`peekCredits` 支持无进程开销的即时缓存读取。
-- 当选中 `qoder-intl` 模型时，Pi 底部状态栏显示思考档、缓存剩余积分（如 `3,140 cr`）、多账号启用数（`2 accts`），疑似排队时显示 `queued` 标志；切到其他提供方自动清除。
+- 当选中当前 Qoder provider 模型时，Pi 底部状态栏显示思考档、主会话累计消耗积分、缓存剩余积分与剩余百分比、多账号启用数，疑似排队时显示 `queued` 标志；切到其他提供方自动清除。主会话累计在切模型或历史重建后继续保留，不重复累加同一 ACP 会话的累计样本。
 
 ### 4. 无头浏览器授权链接登录
 
@@ -135,7 +139,7 @@ pi -e ./pi-qoder-acp --list-models
 ### 6. 10605 防风控与安全重试边界
 
 - **10605 / `queue_failed` 队列风控与设备/IP 强关联**：命中后账号进入长冷却（默认约 10 分钟，按上游 `retry-after`），会话打上 `queueSuspected` 标记，**绝不跨账号重放或轮换**（即便 `rotateOnRateLimit=true` 也只针对普通非 10605 限流，且默认关闭）。
-- 默认单账号并发上限 `2`、请求排队 45s（`queueNoticeMs`）后给出排队提醒；提供方默认并发请求上限 `8`、常驻会话上限 `8`。
+- 默认单账号并发上限 `2`、请求排队 45s（`queueNoticeMs`）后给出排队提醒；提供方默认并发请求上限 `8`、常驻会话上限 `8`。`/qoder concurrency off` 仅关闭单账号准入，后两项资源限制与 10605 冷却仍生效。
 - Pi `streamSimple` 外层自动重试上限 `MAX_STREAM_RETRIES = 2`，`RETRYABLE_STREAM_CODES` **严格只有 `TIMEOUT`、`TRANSPORT`、`SERVER`**，且仅在尚未输出可见内容前退避重试；`RATE_LIMIT`、`QUOTA`、`AUTH` 与任何 `10605` 错误一律立即抛出，绝不撞击上游风控。
 
 ### 7. 多账号隔离与 `socks5h://` 代理限制
@@ -184,7 +188,8 @@ pi -e ./pi-qoder-acp --list-models
     "weight": 1
   },
   "rotateOnRateLimit": false,
-  "showCreditMultiplier": true
+  "showCreditMultiplier": true,
+  "checkin": { "enabled": false, "time": "10:05" }
 }
 ```
 
@@ -194,13 +199,23 @@ pi -e ./pi-qoder-acp --list-models
 | `configDir` | 运行时工作区、目录缓存、积分缓存与账号池根目录（必须是绝对路径或留空） |
 | `defaultEffort` | 默认思考强度：`low` / `medium` / `high` / `max` |
 | `mcpTransport` | 工具桥传输：`auto` / `http` / `stdio` |
-| `maxConcurrentPerAccount` | 单账号并发槽位上限（1..16，默认 2） |
+| `maxConcurrentPerAccount` | 单账号并发槽位上限（1..16，默认 2；`0` 关闭该限制，全局限制仍生效） |
 | `accounts[]` | 沙箱账号列表：`id`、`displayName`、`home`、`enabled`、`env`、`contextWindow`、`visibleModels`、`priority`、`weight` |
 | `useSystemAccount` / `systemProfile` | 是否启用本机默认账号及其代理/窗口/模型白名单覆盖 |
 | `visibleModels` / `hiddenModels` | 提供方级模型白名单与黑名单（支持 `*` 后缀前缀通配） |
 | `showCreditMultiplier` | 是否在模型选择器名称后显示积分倍率标签 |
+| `checkin` | 每日签到自动调度：`enabled` 默认 `false`，`time` 为 UTC+8 `HH:MM`，默认 `10:05` |
 
 扩展启动时**不会自动读取 `~/.dsh`**；只有用户显式运行 `/qoder accounts import-dsh` 才会从 `~/.dsh/storages/qoder-intl-acp/accounts` 导入非系统沙箱账号目录。
+
+## 每日签到（社区接口）
+
+`/qoder checkin` 支持一键全部或单账号签到，`/qoder checkin-auto` 保存自动签到开关与时间。定时任务仅在 Pi 宿主运行期间执行，成功记录按窗口落盘去重，失败有退避与次数上限；北京时间 10:00 前不会自动领取上一窗口。
+
+- 这是参考 [Qoder-Daily](https://github.com/L0NE-6/Qoder-Daily)、[auto-checkin](https://github.com/iicookies/auto-checkin) 与 [credit-checkin](https://github.com/tuxinlab/credit-checkin) 独立实现的**未公开社区接口**，并非官方公开承诺的 API；接口变化、账号资格与设备风控均可能导致失败，不保证奖励到账。
+- 签到需单独配置 PAT/Bearer 与本人对应站点的真实 `Cosy-*` 设备信息；不会读取或解密加密 CLI 登录态，也不会生成或轮换机器指纹绕过限制。可复用账号已经显式配置的 `QODER_PERSONAL_ACCESS_TOKEN` / `QODERCN_PERSONAL_ACCESS_TOKEN`。
+- `/qoder checkin-credential <accountId>` 通过交互输入收集凭据，不接受 raw token 作为命令参数。Pi 当前输入框不支持密码掩码，因此执行前会明确提示输入内容可见；保存后不回显，凭据仅以 `0600` 私有文件保存。
+- 仅识别当前有效的每日通用 100 Credits 活动，不领取升级券或模型专属活动；设备限制不会冒充签到成功。官方窗口与资格以[国际站规则](https://docs.qoder.com/events/100credits.md)和[国内站规则](https://docs.qoder.cn/zh/events/100credits)为准。
 
 ## 开发
 
