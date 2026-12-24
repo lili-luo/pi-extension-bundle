@@ -128,7 +128,7 @@ pi -e ./pi-qoder-acp --list-models
 
 ### 5. 模型倍率与启动兜底目录
 
-- 首次启动尚未完成 `session/new` 时，`FALLBACK_MODELS` 立即提供 9 款 Qoder Intl 模型（`cmodel` Cantus、`smodel` Sonus、`auto` Auto、`ultimate` Ultimate、`efficient` Efficient、`fast` Fast、`qmodel_latest` Qwen4-Max、`kmodel` Kimi-K3.2-Flash、`gmodel` GLM-5.4），启动默认静默透传 `--context-window 1000000`（19 款 1M 模型启用百万上下文，`Efficient` 保持 200K）并附带 `low`/`medium`/`high`/`max` 思考档。
+- 首次启动尚未完成 `session/new` 时，`FALLBACK_MODELS` 立即提供 9 款 Qoder Intl 模型（`cmodel` Cantus、`smodel` Sonus、`auto` Auto、`ultimate` Ultimate、`efficient` Efficient、`fast` Fast、`qmodel_latest` Qwen4-Max、`kmodel` Kimi-K3.2-Flash、`gmodel` GLM-5.4），启动默认静默透传 `--context-window 1000000` 与 `QODER_EXPOSE_TOKEN_USAGE=1`（19 款 1M 模型启用百万上下文并上报精确 token 与缓存命中率，`Efficient` 保持 200K）并附带 `low`/`medium`/`high`/`max` 思考档。
 - warmup 完成后自动合并实时 `models.availableModels` 与 `configOptions` 下发全量目录，并持久化缓存供下次冷启动快速展示。
 - `showCreditMultiplier: true` 时模型名展示积分倍率徽标（如 `Cantus · 8x`、`Qwen4-Max · Free`）；Pi 的 `xhigh`/`max` 均映射至 Qoder `max` 档。
 

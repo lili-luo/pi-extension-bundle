@@ -21,6 +21,7 @@ export const SITE_PROFILES = {
         configDirEnv: 'QODERCN_CONFIG_DIR',
         homeEnv: 'QODERCN_HOME',
         forceFileStorageEnv: 'QODERCN_FORCE_FILE_STORAGE',
+        exposeTokenUsageEnv: 'QODERCN_EXPOSE_TOKEN_USAGE',
         patEnv: 'QODERCN_PERSONAL_ACCESS_TOKEN',
         sakEnv: 'QODERCN_SERVICE_ACCOUNT_KEY',
         metaNamespace: 'qodercn',
@@ -40,6 +41,7 @@ export const SITE_PROFILES = {
         configDirEnv: 'QODER_CONFIG_DIR',
         homeEnv: 'QODER_HOME',
         forceFileStorageEnv: 'QODER_FORCE_FILE_STORAGE',
+        exposeTokenUsageEnv: 'QODER_EXPOSE_TOKEN_USAGE',
         patEnv: 'QODER_PERSONAL_ACCESS_TOKEN',
         sakEnv: 'QODER_SERVICE_ACCOUNT_KEY',
         metaNamespace: 'qoder',
@@ -72,6 +74,7 @@ export function withSiteEnvironment(env, site) {
         ...env,
         [profile.forceFileStorageEnv]: 'true',
         QODER_FORCE_FILE_STORAGE: 'true',
+        [profile.exposeTokenUsageEnv]: env[profile.exposeTokenUsageEnv] ?? '1',
         QODER_MCP_LAZY: undefined,
         QODERCN_MCP_LAZY: undefined,
     };

@@ -22,7 +22,9 @@ import {
 import { classifyQoderError } from '../lib/failure.js'
 import { LlmError } from '../lib/llm-types.js'
 import { isQueueLimitError, mapError } from '../lib/runtime.js'
-import { validateAccountEnv } from '../lib/preflight.js'
+import { childEnvironment, validateAccountEnv } from '../lib/preflight.js'
+import { withSiteEnvironment } from '../lib/site.js'
+import { extractUsageFromPromptResult, promptContextTokens, toTokenUsage } from '../lib/usage.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const fake = join(here, 'fake-qoder.mjs')
@@ -168,4 +170,38 @@ test('failure classification maps 10605, socks5h, and AUTH correctly and LlmErro
   assert.equal(llmErr.failure.isQueueLimit, true)
   assert.equal(llmErr.failure.status, 403)
   assert.equal(isQueueLimitError(llmErr), true)
+})
+
+test('Qoder 1.2.4 token telemetry env default, inclusive-input unpacking, and explicit zero cacheReadTokens', () => {
+  const siteEnv = withSiteEnvironment({}, 'intl')
+  assert.equal(siteEnv.QODER_EXPOSE_TOKEN_USAGE, '1')
+  assert.equal(withSiteEnvironment({ QODER_EXPOSE_TOKEN_USAGE: '0' }, 'intl').QODER_EXPOSE_TOKEN_USAGE, '0')
+  const childEnv = childEnvironment('intl', {}, { PATH: '/usr/bin' }, 'darwin')
+  assert.equal(childEnv.QODER_EXPOSE_TOKEN_USAGE, '1')
+  assert.equal(childEnvironment('intl', { QODER_EXPOSE_TOKEN_USAGE: '0' }, { PATH: '/usr/bin' }, 'darwin').QODER_EXPOSE_TOKEN_USAGE, '0')
+
+  // Live Qoder 1.2.4 Turn 2: 3828 total prompt tokens (3739 cached -> 89 uncached, 98% cache hit).
+  const warm = extractUsageFromPromptResult({
+    stopReason: 'end_turn',
+    usage: { inputTokens: 3828, outputTokens: 4, totalTokens: 3832, cachedReadTokens: 3739, cachedWriteTokens: 0 },
+  })
+  assert.ok(warm !== undefined)
+  assert.equal(warm.inputTokens, 89)
+  assert.equal(warm.cacheReadTokens, 3739)
+  assert.equal(warm.cacheReported, true)
+  const warmUsage = toTokenUsage({ calls: 1, sample: warm })
+  assert.equal(promptContextTokens(warmUsage), 3828)
+  assert.equal(warmUsage.cacheReadTokens, 3739)
+
+  // Cold first step explicitly reporting cachedReadTokens: 0 must preserve cacheReadTokens: 0.
+  const cold = extractUsageFromPromptResult({
+    stopReason: 'end_turn',
+    usage: { inputTokens: 5000, outputTokens: 100, totalTokens: 5100, cachedReadTokens: 0, cachedWriteTokens: 0 },
+  })
+  assert.ok(cold !== undefined)
+  assert.equal(cold.cacheReported, true)
+  const coldUsage = toTokenUsage({ calls: 1, sample: cold })
+  assert.equal('cacheReadTokens' in coldUsage, true)
+  assert.equal(coldUsage.cacheReadTokens, 0)
+  assert.equal(promptContextTokens(coldUsage), 5000)
 })
