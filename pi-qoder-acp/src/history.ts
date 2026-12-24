@@ -51,10 +51,10 @@ export function bridgeSystemPrompt(prefix: string): string {
  * longer fits is refused explicitly so Pi compacts instead of the extension
  * silently dropping context.
  */
-export const REPLAY_BUDGET_BYTES = 512 * 1024
+export const REPLAY_BUDGET_BYTES = 1536 * 1024
 
 /** Absolute prompt ceiling for the ACP transport; no replay may ever exceed it. */
-export const MAX_REPLAY_BYTES = 1024 * 1024
+export const MAX_REPLAY_BYTES = 2048 * 1024
 
 const CONTEXT_OPEN = '<pi_context>\n'
 const CONTEXT_CLOSE = '\n</pi_context>\n\n'

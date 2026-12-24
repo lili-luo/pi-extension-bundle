@@ -25,7 +25,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { LlmError } from "./llm-types.js";
 import { AcpProcess, } from "./acp-process.js";
-import { ModelCatalog, effortValueFor, effortsFromValues, extractEffortsFromConfigOptions, nearestEffort, } from "./catalog.js";
+import { DEFAULT_CONTEXT_WINDOW, ModelCatalog, effortValueFor, effortsFromValues, extractEffortsFromConfigOptions, nearestEffort, } from "./catalog.js";
 import { AccountPool, accountVisibleModels, buildLayouts, ensureLayout, } from "./acp-account-pool.js";
 import { EFFORTS, asEffort, asMcpTransport, current, } from "./config.js";
 import { AcpTurn, pumpStep } from "./conversation.js";
@@ -92,13 +92,20 @@ export function sanitizeQoderMcpName(name) {
 }
 /**
  * Build the `qodercn --acp` / `qoder --acp` launch argv, verified on Qoder CLI
- * 1.2.4. `--tools ""` MUST stay at the very end so built-in tools are stripped
- * while injected `mcp__<serverName>__*` tools survive as first-class tools.
+ * 1.2.4. `--context-window` defaults silently to 1,000,000 (1M) so every
+ * 1M-capable model uses full 1M context while 200K-only models (`efficient`)
+ * fall back cleanly inside Qoder CLI; `--tools ""` MUST stay at the very end so
+ * built-in tools are stripped while injected `mcp__<serverName>__*` tools
+ * survive as first-class tools.
  * @param binary - resolved Qoder CLI executable.
  * @param serverName - this session's MCP server name (`pi_qoder_<16 hex>`).
+ * @param contextWindow - requested CLI context window in tokens (default 1,000,000).
  * @returns the complete child argv.
  */
-export function buildAcpArgv(binary, serverName) {
+export function buildAcpArgv(binary, serverName, contextWindow = DEFAULT_CONTEXT_WINDOW) {
+    const windowArg = Number.isInteger(contextWindow) && contextWindow > 0
+        ? ['--context-window', String(contextWindow)]
+        : [];
     return [
         binary,
         '--acp',
@@ -109,6 +116,7 @@ export function buildAcpArgv(binary, serverName) {
         '--settings', JSON.stringify({ autoMemoryEnabled: false, autoMemoryUserScopeEnabled: false, mcp: { lazyLoad: false } }),
         '--allowed-tools', `mcp__${serverName}__*`,
         '--system-prompt', bridgeSystemPrompt(toolPrefix(serverName)),
+        ...windowArg,
         '--tools', '',
     ];
 }
@@ -1645,8 +1653,11 @@ export class QoderRuntime {
             conv.serverName = serverName;
             conv.advertisedTools = [...tools];
             conv.fingerprint = this.fingerprint(system, tools);
+            const requestedContextWindow = this.accountContextWindow(account) > 0
+                ? this.accountContextWindow(account)
+                : DEFAULT_CONTEXT_WINDOW;
             const proc = new AcpProcess({
-                argv: buildAcpArgv(this.binary, serverName),
+                argv: buildAcpArgv(this.binary, serverName, requestedContextWindow),
                 cwd: workspace,
                 spawn: this.spawnAcpFn,
                 clientVersion: CLIENT_VERSION,

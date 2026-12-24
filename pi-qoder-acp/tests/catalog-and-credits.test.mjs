@@ -40,11 +40,12 @@ test('FALLBACK_MODELS provides ready-to-select Qoder Intl models with accurate w
     assert.ok(m.contextWindow >= 128_000)
   }
   assert.equal(byId.get('cmodel').name, 'Cantus')
-  assert.equal(byId.get('cmodel').contextWindow, 200_000)
+  assert.equal(byId.get('cmodel').contextWindow, 1_000_000)
   assert.equal(byId.get('smodel').name, 'Sonus')
   assert.equal(byId.get('qmodel_latest').contextWindow, 1_000_000)
-  assert.equal(byId.get('kmodel').contextWindow, 256_000)
-  assert.equal(byId.get('fast').contextWindow, 128_000)
+  assert.equal(byId.get('kmodel').contextWindow, 1_000_000)
+  assert.equal(byId.get('fast').contextWindow, 1_000_000)
+  assert.equal(byId.get('efficient').contextWindow, 200_000)
 })
 
 test('creditMultiplierBadgeFor and creditBadgeFor map multipliers to labels and colors', () => {
